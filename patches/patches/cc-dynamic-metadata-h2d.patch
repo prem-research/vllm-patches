@@ -5,7 +5,7 @@
 # guard-must-contain: from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 #
 # Stage CPU-owned request/logit/query metadata independently of queued compute.
-# Opt-in PCCI_CC_DYNAMIC_H2D=1 plus actual CC; capture uses original helper.
+# Opt-in VLLM_CC_DYNAMIC_H2D=1 plus actual CC; capture uses original helper.
 # Alias preserves existing cache-index patch context and independent application.
 #
 --- a/vllm/v1/worker/gpu/model_runner.py
@@ -38,7 +38,7 @@
 +
 +def async_tensor_h2d(data, device=None, dtype=None, out=None):
 +    destination = out.device if out is not None else torch.device(device) if device is not None else None
-+    if (os.environ.get("PCCI_CC_DYNAMIC_H2D") != "1"
++    if (os.environ.get("VLLM_CC_DYNAMIC_H2D") != "1"
 +            or not is_confidential_compute()
 +            or destination is None or destination.type != "cuda"
 +            or torch.cuda.is_current_stream_capturing()):

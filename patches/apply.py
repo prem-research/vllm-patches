@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -305,28 +306,219 @@ def run(cmd, cwd=None, stdin=None):
                           capture_output=True, text=True)
 
 
+def _have(name):
+    """True if the external binary is on PATH."""
+    return shutil.which(name) is not None
+
+
+class _Hunk:
+    __slots__ = ("old_start", "old_count", "new_start", "new_count", "lines")
+
+    def __init__(self, old_start, old_count, new_start, new_count, lines):
+        self.old_start = old_start
+        self.old_count = old_count
+        self.new_start = new_start
+        self.new_count = new_count
+        self.lines = lines  # list of (tag, text) tag in " "+"-"
+
+
+def _parse_diff(diff):
+    """Parse a unified diff into an ordered list of file sections.
+
+    Each section: (old_path, new_path, [Hunk]). Paths have the leading
+    a/ b/ stripped. A new file is old_path == '/dev/null'.
+    """
+    sections = []
+    cur = None          # [old_path, new_path, hunks]
+    hunk = None         # current _Hunk
+    hunks = None
+    for line in diff.splitlines():
+        if line.startswith("--- "):
+            if cur is not None:
+                sections.append(cur)
+            old = line[4:].strip()
+            cur = [old, None, []]
+            hunks = cur[2]
+            hunk = None
+            continue
+        if line.startswith("+++"):
+            if cur is None:
+                continue
+            new = line[4:].strip()
+            cur[1] = new
+            continue
+        if line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+            if not m:
+                continue
+            os_, oc, ns, nc = (int(m.group(1)),
+                               int(m.group(2) or (1 if m.group(2) is None else 0)),
+                               int(m.group(3)),
+                               int(m.group(4) or (1 if m.group(4) is None else 0)))
+            hunk = _Hunk(os_, oc, ns, nc, [])
+            if hunks is not None:
+                hunks.append(hunk)
+            continue
+        if hunk is not None and line[:1] in (" ", "-", "+"):
+            hunk.lines.append((line[0], line[1:]))
+        # blank line inside a hunk counts as a context line of empty text
+        elif hunk is not None and line == "":
+            hunk.lines.append((" ", ""))
+    if cur is not None:
+        sections.append(cur)
+    return sections
+
+
+def _strip_ab(path):
+    if path in ("/dev/null",):
+        return path
+    if path.startswith("a/") or path.startswith("b/"):
+        return path[2:]
+    return path
+
+
+def _apply_section(text, hunks, reverse):
+    """Apply hunks to `text` (str). Returns new text or raises ValueError.
+
+    Strict, no-fuzz matching: each hunk's context/minus lines must match the
+    file exactly at the expected offset (with a bounded search). `reverse`
+    swaps the meaning of + and - lines.
+    """
+    lines = text.splitlines(keepends=True) if text else []
+
+    def strip_nl(s):
+        return s[:-1] if s.endswith("\n") else s
+
+    # Work line-by-line using the no-newline form for comparison, then re-emit.
+    body = [strip_nl(line) for line in lines]
+
+    for hunk in hunks:
+        # expected old-side lines (context + minus), in reverse for applying reverse
+        if not reverse:
+            expect = [t for (tag, t) in hunk.lines if tag in (" ", "-")]
+        else:
+            expect = [t for (tag, t) in hunk.lines if tag in (" ", "+")]
+        # find the matching start offset, near the declared old_start
+        start_hint = (hunk.old_start - 1) if not reverse else (hunk.new_start - 1)
+        n = len(expect)
+        pos = None
+        # try exact hint first, then scan outward
+        lo, hi = 0, len(body) - n
+        if 0 <= start_hint <= max(lo, hi):
+            for d in (0,) + tuple(range(1, 201)):
+                for cand in ((start_hint + d, start_hint - d) if d else (start_hint,)):
+                    if 0 <= cand <= max(lo, -1) and cand + n <= len(body):
+                        if body[cand:cand + n] == expect:
+                            pos = cand
+                            break
+                if pos is not None:
+                    break
+        if pos is None:
+            # full scan as a last resort (still exact, no fuzz)
+            for cand in range(0, len(body) - n + 1):
+                if body[cand:cand + n] == expect:
+                    pos = cand
+                    break
+        if pos is None:
+            raise ValueError("hunk does not apply: context not found "
+                             "(already applied or source changed)")
+        # build replacement lines (new-side), preserving original newline style
+        if not reverse:
+            repl = [t for (tag, t) in hunk.lines if tag in (" ", "+")]
+        else:
+            repl = [t for (tag, t) in hunk.lines if tag in (" ", "-")]
+        body[pos:pos + n] = repl
+
+    # reattach newlines: keep a trailing newline if the source had one
+    had_trailing_nl = bool(lines) and lines[-1].endswith("\n")
+    out = "\n".join(body)
+    if had_trailing_nl or (not lines and not out):
+        out += "\n"
+    return out
+
+
+def py_apply_diff(root, diff, reverse=False, dry_run=False):
+    """Pure-Python fallback for git apply / patch. Returns (ok, message).
+
+    Handles create (old path /dev/null), modify, and reverse. Writes files
+    under `root` only when dry_run is False.
+    """
+    try:
+        sections = _parse_diff(diff)
+    except Exception as e:  # noqa: BLE001
+        return False, f"diff parse error: {e}"
+    if not sections:
+        return False, "no file sections in diff"
+    for old_path, new_path, hunks in sections:
+        old = _strip_ab(old_path)
+        new = _strip_ab(new_path) if new_path else old
+        target = root / new
+        if old == "/dev/null":
+            if target.exists() and not reverse:
+                if dry_run:
+                    return False, f"file already exists: {new}"
+                continue
+            if reverse:
+                if target.exists() and not dry_run:
+                    target.unlink()
+                continue
+            # create
+            if dry_run:
+                continue
+            content = _apply_section("", hunks, reverse)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+            continue
+        # modify existing
+        if not target.is_file():
+            return False, f"target missing: {new}"
+        current = target.read_text(errors="replace")
+        try:
+            newtext = _apply_section(current, hunks, reverse)
+        except ValueError as e:
+            return False, str(e)
+        if not dry_run:
+            target.write_text(newtext)
+    return True, "ok"
+
+
 def already_applied(root, diff):
-    """git knows if the diff is already applied (in reverse)."""
-    r = run(["git", "apply", "--reverse", "--check", "-p1"],
-            cwd=root, stdin=diff)
-    return r.returncode == 0
+    """True if the diff is already applied (verified in reverse)."""
+    if _have("git"):
+        r = run(["git", "apply", "--reverse", "--check", "-p1"],
+                cwd=root, stdin=diff)
+        return r.returncode == 0
+    ok, _ = py_apply_diff(root, diff, reverse=True, dry_run=True)
+    return ok
 
 
 def dry_run(root, diff):
-    r = run(["patch", "-p1", "--dry-run", "--batch", "--force"],
-            cwd=root, stdin=diff)
-    if r.returncode == 0:
-        return True, (r.stdout + r.stderr).strip()
-    # a "Reversed (or previously applied) patch detected" is not an error
-    if "Reversed (or previously applied) patch detected" in r.stdout + r.stderr:
-        return "already", (r.stdout + r.stderr).strip()
-    return False, (r.stdout + r.stderr).strip()
+    if _have("patch"):
+        r = run(["patch", "-p1", "--dry-run", "--batch", "--force"],
+                cwd=root, stdin=diff)
+        if r.returncode == 0:
+            return True, (r.stdout + r.stderr).strip()
+        out = r.stdout + r.stderr
+        if "Reversed (or previously applied) patch detected" in out:
+            return "already", out.strip()
+        return False, out.strip()
+    ok, msg = py_apply_diff(root, diff, dry_run=True)
+    if ok:
+        return True, msg
+    # distinguish already-applied (reverse applies cleanly) from a real failure
+    rev, _ = py_apply_diff(root, diff, reverse=True, dry_run=True)
+    if rev:
+        return "already", msg
+    return False, msg
 
 
 def apply(root, diff):
-    r = run(["patch", "-p1", "--batch", "--force"], cwd=root, stdin=diff)
-    out = (r.stdout + r.stderr).strip()
-    return r.returncode == 0, out
+    if _have("patch"):
+        r = run(["patch", "-p1", "--batch", "--force"], cwd=root, stdin=diff)
+        out = (r.stdout + r.stderr).strip()
+        return r.returncode == 0, out
+    ok, msg = py_apply_diff(root, diff, dry_run=False)
+    return ok, msg
 
 
 def guard_ok(root, meta):
