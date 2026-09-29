@@ -66,6 +66,7 @@ above it:
 # severity: required|advisory        (default: required)
 # vllm: ">=0.30.0 <0.31.0"           (default: *  — any version)
 # target: vllm/utils/platform_utils.py
+# creates: vllm/v1/worker/gpu/cc_dynamic_h2d.py   (optional, space-separated)
 # guard-must-contain: "@cache\ndef is_uva_available()"
 ```
 
@@ -73,6 +74,12 @@ above it:
   plus `x` wildcards). A patch outside the range is skipped; for
   `required` severity that still fails the run, so an outdated patch set
   never silently ships.
+- `creates` lists files the patch **creates** (a `--- /dev/null` section). The
+  runner records them even though `guard-must-contain` only checks the single
+  existing `target`. After applying, each created `.py` file is **import
+  smoke-tested** with the patched tree on `sys.path` (not just `py_compile`),
+  so a new module whose `import` statement is broken fails the build instead
+  of failing at runtime.
 - `guard-must-contain` must be present in the target before the patch
   applies. If upstream changed or already merged the fix, the patch is
   skipped with a reason instead of fuzz-misapplying. (For `required`

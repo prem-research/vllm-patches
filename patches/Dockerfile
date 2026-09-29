@@ -25,6 +25,6 @@ RUN set -eu \
          || { echo "=== patch apply failed; report: ==="; \
               python3 /opt/patches/apply.py report $ROOT_ARGS 2>&1 || true; \
               exit 1; } ) \
-    && python3 /opt/patches/apply.py report $ROOT_ARGS > /opt/patches/patch-report.json
-
-LABEL org.opencontainers.image.report="/opt/patches/patch-report.json"
+    && echo "=== patch report ===" \
+    && python3 /opt/patches/apply.py report $ROOT_ARGS 2>&1 >/opt/patch-report.json \
+    && rm -rf /opt/patches

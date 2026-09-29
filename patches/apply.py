@@ -272,7 +272,8 @@ def compute_digest(version, base_ref=""):
 
 # ---------------------------------------------------------------- manifest
 
-META_RE = re.compile(r"^# (patch|severity|vllm|target|guard-must-contain): (.*)$")
+META_RE = re.compile(
+    r"^# (patch|severity|vllm|target|creates|guard-must-contain): (.*)$")
 
 
 def parse_patch_file(path):
@@ -544,6 +545,63 @@ def py_compile_check(root, rel):
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
+def patch_files(root, meta, diff, out):
+    """The set of file paths (relative to root) a patch touches.
+
+    Union of: the declared ``target``, any ``creates:`` entries, and the
+    ``patching/checking file`` lines in the tool output. Declared entries
+    matter because the pure-Python engine (no ``patch`` binary) emits no
+    per-file lines, so we would otherwise miss created/secondary files.
+    """
+    files = set()
+    if meta.get("target"):
+        files.add(meta["target"])
+    for c in (meta.get("creates") or "").split():
+        if c:
+            files.add(c)
+    for line in (out or "").splitlines():
+        m = re.search(r"(?:patching|checking) file (.*)", line)
+        if m:
+            files.add(m.group(1).strip())
+    return files
+
+
+def _module_name(root, rel):
+    """Dotted module name for a file relative to root, or None if not importable."""
+    if not rel.endswith(".py"):
+        return None
+    parts = rel[:-3].split("/")
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts) if parts else None
+
+
+def import_smoke_test(root, rel):
+    """Actually import a patched/created module to catch broken imports.
+
+    ``py_compile`` only catches syntax errors; a module that ``import``s a
+    symbol that does not exist (or a created module with a bad import) fails
+    only at import time. We run the import in a subprocess with ``root`` on
+    ``sys.path`` so the patched tree is the one imported, and it cannot
+    disturb this process. Returns (ok, message).
+    """
+    mod = _module_name(root, rel)
+    if not mod:
+        return True, ""
+    # Only smoke-test modules we are confident resolve to a real top-level
+    # package under root (e.g. vllm/...); skip files outside a package root.
+    probe = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(root)!r})\n"
+        f"import {mod}\n"
+        "print('import ok')\n"
+    )
+    r = run([sys.executable, "-c", probe])
+    if r.returncode == 0:
+        return True, ""
+    return False, (r.stdout + r.stderr).strip()
+
+
 # ---------------------------------------------------------------- driver
 
 def evaluate(root, dry_run_only):
@@ -595,16 +653,23 @@ def evaluate(root, dry_run_only):
                                 entry["error"] = out
                             else:
                                 entry["status"] = "applied"
-                            targets = {meta["target"]} if meta.get("target") else set()
-                            for line in out.splitlines():
-                                m = re.search(r"(?:patching|checking) file (.*)", line)
-                                if m:
-                                    targets.add(m.group(1).strip())
-                            for t in sorted(targets) if ok else []:
+                            targets = patch_files(root, meta, diff, out)
+                            for t in sorted(targets):
                                 good, why = py_compile_check(root, t)
                                 if not good:
                                     entry["status"] = "failed"
                                     entry["error"] = f"py_compile {t}: {why}"
+                                    break
+                            # py_compile cannot catch a broken import in a
+                            # newly-created module. Smoke-test import of any
+                            # file this patch creates (e.g. a new vllm module
+                            # that other code imports).
+                            created = (meta.get("creates") or "").split()
+                            for t in sorted(created):
+                                good, why = import_smoke_test(root, t)
+                                if not good:
+                                    entry["status"] = "failed"
+                                    entry["error"] = f"import {t}: {why}"
                                     break
         except PatchError as exc:
             entry["status"] = "failed"

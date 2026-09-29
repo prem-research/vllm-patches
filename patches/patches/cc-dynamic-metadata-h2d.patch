@@ -2,6 +2,7 @@
 # severity: required
 # vllm: ">=0.30.0 <0.31.0"
 # target: vllm/v1/worker/gpu/model_runner.py
+# creates: vllm/v1/worker/gpu/cc_dynamic_h2d.py
 # guard-must-contain: from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 #
 # Stage CPU-owned request/logit/query metadata independently of queued compute.

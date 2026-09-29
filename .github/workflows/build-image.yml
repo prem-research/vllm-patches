@@ -127,11 +127,3 @@ jobs:
             ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ matrix.item.digest }}
             ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-latest
             ${{ inputs.extra_tags }}
-
-      - name: Show the patch report baked into the image
-        if: steps.dup.outputs.already != 'true'
-        run: |
-          docker buildx imagetools inspect \
-            "ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ matrix.item.digest }}" \
-            --format '{{json .Image}}' \
-            | python3 -c 'import json, sys; d = json.load(sys.stdin); img = d.get("linux/amd64", d); print(json.dumps(img.get("config", {}).get("Labels", {}), indent=2))'
