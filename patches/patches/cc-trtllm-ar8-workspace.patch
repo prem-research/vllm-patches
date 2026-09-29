@@ -1,0 +1,34 @@
+# patch: cc-trtllm-ar8-workspace
+# severity: required
+# vllm: ">=0.30.0 <0.31.0"
+# target: vllm/distributed/device_communicators/flashinfer_all_reduce.py
+# guard-must-contain: self.max_num_tokens = 0
+#
+# Bounded 8 MiB standalone TRTLLM cutoff and allocation, preserving size guards.
+# PCCI_CC_FI_AR_MAX_MIB=8 + explicit trtllm + actual CC + B200/TP8 only.
+#
+--- a/vllm/distributed/device_communicators/flashinfer_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_all_reduce.py
+@@ -397,6 +397,22 @@
+             if tuned_max_size is not None
+             else int(default_max_size_mb * MiB)
+         )
++        # Bounded opt-in experiment: expand the standalone TRTLLM workspace
++        # and dispatch budget together, before any IPC workspace/capture exists.
++        # Do not alter fusion policy or weaken the runtime safety predicates.
++        if os.environ.get("PCCI_CC_FI_AR_MAX_MIB") == "8":
++            from flashinfer.utils import is_confidential_compute
++
++            capability = current_platform.get_device_capability()
++            if (
++                backend == "trtllm"
++                and self.world_size == 8
++                and capability is not None
++                and capability.to_int() == 100
++                and is_confidential_compute()
++            ):
++                self.max_workspace_size = 8 * MiB
++                logger.info("PCCI experiment: TRTLLM standalone AR budget=8 MiB")
+         self.max_num_tokens = 0
+         self.disabled = False
+ 

@@ -19,12 +19,12 @@ LABEL org.opencontainers.image.description="vLLM pre-patched for GPU confidentia
 COPY patches/ /opt/patches/
 
 ARG VLLM_ROOT=
-RUN set -euo pipefail \
-    && ROOT_ARGS=\"${VLLM_ROOT:+--root $VLLM_ROOT}\" \
+RUN set -eu \
+    && ROOT_ARGS="${VLLM_ROOT:+--root $VLLM_ROOT}" \
     && ( python3 /opt/patches/apply.py apply $ROOT_ARGS \
-         || { echo "=== patch apply failed; report: ===" \
-              python3 /opt/patches/apply.py report $ROOT_ARGS 2>&1 || true \
+         || { echo "=== patch apply failed; report: ==="; \
+              python3 /opt/patches/apply.py report $ROOT_ARGS 2>&1 || true; \
               exit 1; } ) \
     && python3 /opt/patches/apply.py report $ROOT_ARGS > /opt/patches/patch-report.json
 
-LABEL patch-report="$(cat /opt/patches/patch-report.json)"
+LABEL org.opencontainers.image.report="/opt/patches/patch-report.json"

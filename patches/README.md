@@ -205,3 +205,55 @@ image.
    `apply` to confirm the idempotent path.
 4. Commit. CI dry-runs the whole set against the declared base version;
    the next build-image run ships it.
+
+## Nemotron metadata and standalone all-reduce additions (2026-09-29)
+
+Two opt-in patches extend the four existing patches without changing them:
+
+- `cc-dynamic-metadata-h2d`: stages CPU-owned request-index, logits-offset and
+  query-offset metadata on a separate stream. A completion event protects CPU
+  source reuse; the consumer stream retains the staging allocation and orders
+  any copy into an existing output buffer. Requires `PCCI_CC_DYNAMIC_H2D=1`
+  and detected CC. During CUDA graph capture it uses the original helper.
+- `cc-trtllm-ar8-workspace`: increases both the standalone all-reduce allocation
+  and dispatch cutoff to 8 MiB. Requires `PCCI_CC_FI_AR_MAX_MIB=8`, explicit
+  `VLLM_FLASHINFER_ALLREDUCE_BACKEND=trtllm`, detected CC, B200 capability100 and
+  TP8. Existing dtype, layout, token-count and workspace checks remain. AUTO
+  chooses the collective strategy; no forced one-shot or fusion-policy change.
+
+The existing patches use `VLLM_CC_DEFER_OUTPUT_COPY`, `VLLM_CC_STAGED_H2D` and
+`VLLM_CC_CACHE_IDX_MAPPING`; the two additions retain their validated `PCCI_*`
+variable names. Do not substitute prefixes. Leave index caching disabled for
+this tested configuration. The dynamic import alias intentionally preserves
+existing index-cache patch context, so the complete set applies and remains
+idempotent in filename order. No profiling hooks are added.
+
+On 8×B200 CC, vLLM0.30.0, RedHat NemotronUltra550B FP8, DFlash7, async/V2,
+expert parallelism off and fusion off, the AR8 deployment passed 1,024 concurrent
+correctness requests and six official Rust `vllm-bench` runs with zero errors.
+Two-run means against the immediately preceding no-profile deployment were:
+
+- c1: 169.24 →177.20 output tok/s (+4.7%).
+- c32: 1,558.41 →1,656.89 (+6.3%).
+- c64: 2,127.30 →2,180.31 (+2.5%).
+
+These are short-chat measurements, not proof of the <5% CC-overhead target.
+The c64 difference is smaller than run-to-run spread; AR8 runs were
+2,237.13 and2,123.49 tok/s. An isolated graph benchmark also favored TRTLLM AUTO
+at256×8192 BF16 (58.53µs versus NCCL91.17µs, including an equal input-reset copy),
+but regressed at1024×8192. That supports retaining a bounded cutoff, not forcing
+TRTLLM at all sizes. GPU correctness tests covered fractional and exact inputs,
+PDL-dependent consumers and mixed-width workspace reuse. Client throughput
+comes from unprofiled serving runs; CUDA-event elapsed timings were not used
+for the collective comparison.
+
+Evidence paths in the PCCI workspace:
+`investigations/nemotron-cc-ar-cutoff-20260929/bench-retry.log` and node result
+folders `nemotron-cc-ar8-serving-20260929/on/results` versus
+`nemotron-cc-no-profile-20260929/on/results`. Public upstream context:
+[FlashInfer CC workspace support](https://github.com/flashinfer-ai/flashinfer/pull/3993).
+
+Validation: all six patches dry-run and apply against the five pristine target
+files from the upstream v0.30.0 tag, all resulting Python files compile, and a
+second apply/check reports all six already applied. Runner regression tests:
+`python3 -m unittest discover -s patches/tests -v`.

@@ -146,16 +146,16 @@ def detect_version(root):
     env = os.environ.get("PATCH_VLLM_VERSION")
     if env:
         return env
-    candidates = [
-        root / "vllm" / "_version.py",
-        root / "vllm" / "version.py",
-        root / "vllm" / "__init__.py",
-    ]
-    for p in candidates:
-        if not p.is_file():
+    # Wheels keep a generated version literal in _version.py (setuptools-scm);
+    # __init__.py / version.py import it indirectly. Read the literal without
+    # importing CUDA dependencies. The regex also accepts the "__version__ =
+    # version = '... '" form some builds emit.
+    for name in ("_version.py", "version.py", "__init__.py"):
+        path = root / "vllm" / name
+        if not path.is_file():
             continue
-        m = re.search(r"^__version__\s*=\s*[\"']([^\"']+)[\"']",
-                      p.read_text(errors="replace"), re.MULTILINE)
+        m = re.search(r"^__version__\s*=\s*(?:version\s*=\s*)?[\"']([^\"']+)[\"']",
+                      path.read_text(errors="replace"), re.MULTILINE)
         if m:
             return m.group(1)
     return None
@@ -401,19 +401,19 @@ def evaluate(root, dry_run_only):
                             if not ok:
                                 entry["status"] = "failed"
                                 entry["error"] = out
-                                continue
+                            else:
+                                entry["status"] = "applied"
                             targets = {meta["target"]} if meta.get("target") else set()
                             for line in out.splitlines():
                                 m = re.search(r"(?:patching|checking) file (.*)", line)
                                 if m:
                                     targets.add(m.group(1).strip())
-                            for t in sorted(targets):
+                            for t in sorted(targets) if ok else []:
                                 good, why = py_compile_check(root, t)
                                 if not good:
                                     entry["status"] = "failed"
                                     entry["error"] = f"py_compile {t}: {why}"
                                     break
-                            entry["status"] = "applied"
         except PatchError as exc:
             entry["status"] = "failed"
             entry["error"] = str(exc)
