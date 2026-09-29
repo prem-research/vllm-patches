@@ -76,7 +76,7 @@ def normalize(raw):
     s = (raw or "").strip()
     if not s:
         return ("unknown", None)
-    m = VER_RE.match(s)
+    m = re.match(rf"^v?({NUM})(?:[+.].*)?$", s)
     if m:
         return ("semver", tuple(int(x) for x in m.group(1).split(".")))
     if SHA_RE.match(s):
@@ -144,10 +144,16 @@ def detect_version(root):
     env = os.environ.get("PATCH_VLLM_VERSION")
     if env:
         return env
-    init = root / "vllm" / "__init__.py"
-    if init.is_file():
+    candidates = [
+        root / "vllm" / "_version.py",
+        root / "vllm" / "version.py",
+        root / "vllm" / "__init__.py",
+    ]
+    for p in candidates:
+        if not p.is_file():
+            continue
         m = re.search(r"^__version__\s*=\s*[\"']([^\"']+)[\"']",
-                      init.read_text(errors="replace"), re.MULTILINE)
+                      p.read_text(errors="replace"), re.MULTILINE)
         if m:
             return m.group(1)
     return None
