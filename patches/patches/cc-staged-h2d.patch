@@ -1,0 +1,77 @@
+# patch: cc-staged-h2d
+# severity: required
+# vllm: ">=0.30.0 <0.31.0"
+# target: vllm/v1/worker/gpu/buffer_utils.py
+# guard-must-contain: "return self._uva[:n] if n is not None else self._uva"
+#
+# CC staged host-to-device copies. Under CC a direct pinned H2D into a UVA
+# buffer can race with the kernel that reads it, so copies go through a
+# double-buffered staging tensor on a dedicated prep stream: the CPU source
+# is copied (blocking, since the caller may reuse it) into a stage, then
+# staged to the device buffer non-blocking, with per-slot consume events so
+# an in-flight D2D never overwrites its source. Gated by VLLM_CC_STAGED_H2D=1.
+#
+--- a/vllm/v1/worker/gpu/buffer_utils.py
++++ b/vllm/v1/worker/gpu/buffer_utils.py
+@@ -1,7 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections.abc import Iterable, Sequence
+-from functools import partial
++from functools import partial, cache
++import os
+ 
+ import numpy as np
+ import torch
+@@ -38,6 +39,11 @@
+         return self._uva[:n] if n is not None else self._uva
+ 
+ 
++@cache
++def _cc_prep_stream(device_index: int) -> torch.cuda.Stream:
++    return torch.cuda.Stream(device=device_index)
++
++
+ class NonUvaBuffer:
+     """Explicit-copy fallback for platforms without pinned memory."""
+ 
+@@ -51,8 +57,39 @@
+         self.cpu = torch.zeros(size, dtype=dtype, device="cpu")
+         self.np = self.cpu.numpy()
+         self._uva = torch.zeros(size, dtype=dtype, device=current_platform.device_type)
++        self._cc_staged = os.environ.get("VLLM_CC_STAGED_H2D") == "1"
++        if self._cc_staged:
++            self._cc_stream = _cc_prep_stream(self._uva.device.index)
++            with torch.cuda.stream(self._cc_stream):
++                self._cc_stages = [torch.empty_like(self._uva) for _ in range(2)]
++            self._cc_consumed = [None, None]
++            self._cc_slot = 0
++            logger.info_once("using staged NonUvaBuffer H2D copies")
+ 
+     def uva(self, n: int | None = None) -> torch.Tensor:
++        if self._cc_staged:
++            dst = self._uva if n is None else self._uva[:n]
++            src = self.cpu if n is None else self.cpu[:n]
++            slot = self._cc_slot
++            self._cc_slot ^= 1
++            stage = self._cc_stages[slot]
++            stage = stage if n is None else stage[:n]
++            consumer = torch.cuda.current_stream(self._uva.device)
++            with torch.cuda.stream(self._cc_stream):
++                # Never overwrite staging while an earlier D2D still reads it.
++                if self._cc_consumed[slot] is not None:
++                    self._cc_stream.wait_event(self._cc_consumed[slot])
++                # Blocking is intentional: CPU source may be reused on return.
++                # Only the prep stream is drained, not the current forward.
++                stage.copy_(src, non_blocking=False)
++                ready = torch.cuda.Event()
++                ready.record(self._cc_stream)
++            consumer.wait_event(ready)
++            dst.copy_(stage, non_blocking=True)
++            consumed = torch.cuda.Event()
++            consumed.record(consumer)
++            self._cc_consumed[slot] = consumed
++            return dst
+         if n is None:
+             return self._uva.copy_(self.cpu)
+         return self._uva[:n].copy_(self.cpu[:n])

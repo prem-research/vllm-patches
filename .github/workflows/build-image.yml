@@ -1,0 +1,108 @@
+name: build-image
+
+on:
+  workflow_dispatch:
+    inputs:
+      vllm_base:
+        description: "Build ONLY this base (overrides the VLLM_BASES list)"
+        required: false
+        default: ""
+      nightly_as:
+        description: "Release line a nightly/commit base stands in for (e.g. 0.31.0)"
+        required: false
+        default: ""
+      extra_tags:
+        description: "Extra tags, space separated"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "patches/**"
+      - ".github/workflows/build-image.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  VLLM_BASES: vllm/vllm-openai:v0.30.0
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      bases: ${{ steps.r.outputs.bases }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve base images
+        id: r
+        env:
+          INPUT_VLLM_BASE: ${{ inputs.vllm_base }}
+          INPUT_VLLM_BASE_NIGHTLY_AS: ${{ inputs.nightly_as }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          manual = os.environ.get("INPUT_VLLM_BASE", "").strip()
+          if manual:
+              entries = [manual]
+          else:
+              entries = [b for b in os.environ["VLLM_BASES"].splitlines() if b.strip()]
+          out = []
+          for b in entries:
+              tag = b.rsplit(":", 1)[-1]        # v0.30.0 | nightly-<sha> | glm52-cu130
+              ver = tag.lstrip("v")            # 0.30.0 | nightly-<sha> | glm52-cu130
+              # A semver tag needs no hint. A nightly/commit tag needs
+              # PATCH_NIGHTLY_AS to declare the release line it stands in for;
+              # otherwise range-gated patches are skipped (build still ok if
+              # no required patch targets that line).
+              out.append({"base": b, "ver": ver,
+                          "nightly_as": os.environ.get("INPUT_VLLM_BASE_NIGHTLY_AS", "")})
+          pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a").write(
+              f"bases={json.dumps(out)}\n")
+          print("building:", json.dumps(out))
+          PY
+
+  build:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJson(needs.resolve.outputs.bases) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: patches/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VLLM_BASE=${{ matrix.item.base }}
+            PATCH_NIGHTLY_AS=${{ matrix.item.nightly_as }}
+            PATCH_GIT_REVISION=${{ github.sha }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ github.sha }}
+            ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-latest
+            ${{ inputs.extra_tags }}
+
+      - name: Show the patch report baked into the image
+        run: |
+          docker buildx imagetools inspect \
+            "ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ github.sha }}" \
+            --format '{{json .Image}}' \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); img = d.get("linux/amd64", d); print(json.dumps(img.get("config", {}).get("Labels", {}), indent=2))'

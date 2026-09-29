@@ -1,0 +1,79 @@
+# patch: cc-defer-output-copy
+# severity: required
+# vllm: ">=0.30.0 <0.31.0"
+# target: vllm/v1/worker/gpu/async_utils.py
+# guard-must-contain: "self._has_fault: torch.Tensor | None = None"
+#
+# CC deferred output-copy. Under GPU Confidential Computing the existing
+# output-copy path can stall, so the sampled-token / count / NaN snapshots
+# are taken once on the main stream and the blocking D2H is deferred to the
+# output consumer thread. Gated by VLLM_CC_DEFER_OUTPUT_COPY=1; unusual
+# output features (logprobs, sampling-mask, routed experts, prompt logprobs,
+# EP fault) force the established path.
+#
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import contextlib
++import os
+ from collections.abc import Iterator
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING
+@@ -133,6 +134,33 @@
+         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
+         self.copy_event = torch.cuda.Event(blocking=True)
+         self._has_fault: torch.Tensor | None = None
++        # Experimental CC path: preserve graph-buffer values before later steps
++        # reuse them, then let the existing output consumer issue blocking D2H.
++        # Keep uncommon output features on the established path for this trial.
++        self._cc_deferred = (
++            os.environ.get("VLLM_CC_DEFER_OUTPUT_COPY") == "1"
++            and sampler_output.logprobs_tensors is None
++            and sampler_output.sampling_mask_tensors is None
++            and routed_experts is None
++            and not model_runner_output.prompt_logprobs_dict
++            and not check_ep_fault
++        )
++        if self._cc_deferred:
++            self._cc_copy_stream = copy_stream
++            with torch.cuda.stream(main_stream):
++                self._cc_tokens = sampler_output.sampled_token_ids.clone()
++                self._cc_counts = num_sampled_tokens.clone()
++                self._cc_nans = (
++                    sampler_output.num_nans.clone()
++                    if sampler_output.num_nans is not None else None
++                )
++                self._cc_source_ready = torch.cuda.Event(blocking=True)
++                self._cc_source_ready.record(main_stream)
++            self.logprobs_tensors = None
++            self.sampling_mask_tensors = None
++            self.routed_experts_cpu = None
++            self.prompt_logprobs_dict = {}
++            return
+ 
+         with stream(copy_stream, main_stream):
+             copy_stream.wait_stream(main_stream)
+@@ -165,6 +193,21 @@
+             self.copy_event.record(copy_stream)
+ 
+     def get_output(self) -> ModelRunnerOutput:
++        if self._cc_deferred:
++            # This runs on the executor output thread. An explicit producer
++            # event avoids waiting on work queued later on the main stream.
++            # References above retain snapshot storage until readback completes.
++            self._cc_source_ready.synchronize()
++            with torch.cuda.device(self._cc_tokens.device):
++                with torch.cuda.stream(self._cc_copy_stream):
++                    self.sampled_token_ids = async_copy_to_np(self._cc_tokens)
++                    self.num_sampled_tokens_np = async_copy_to_np(self._cc_counts)
++                    self.num_nans = (
++                        async_copy_to_np(self._cc_nans)
++                        if self._cc_nans is not None else None
++                    )
++                    self.copy_event.record(self._cc_copy_stream)
++            self._cc_deferred = False
+         self.copy_event.synchronize()
+ 
+         # NOTE(woosuk): The following code is to ensure compatibility with
