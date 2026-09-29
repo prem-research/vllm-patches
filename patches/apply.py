@@ -35,6 +35,7 @@ Exit codes: 0 ok, 1 a required patch failed, 2 usage error.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -43,6 +44,7 @@ import sys
 from pathlib import Path
 
 PATCH_DIR = Path(__file__).with_name("patches")
+HERE = Path(__file__).resolve().parent
 
 NUM = r"(\d+(?:\.\d+)*)"
 VER_RE = re.compile(rf"^v?(?:{NUM})$")
@@ -149,6 +151,65 @@ def detect_version(root):
         if m:
             return m.group(1)
     return None
+
+
+# ---------------------------------------------------------------- digest
+
+def _effective_version(version):
+    """The version the patch set is evaluated against, honoring the nightly hint.
+
+    A commit/nightly version that has no PATCH_NIGHTLY_AS resolves to the raw
+    string (matches no numeric range); one with a hint resolves to the hint,
+    which is what actually drives which patches apply.
+    """
+    kind, ver = normalize(version)
+    if kind in ("commit", "nightly") and ver is None:
+        asv = os.environ.get("PATCH_NIGHTLY_AS", "").strip()
+        if asv:
+            return asv
+    return version
+
+
+def compute_digest(version, base_ref=""):
+    """Deterministic content digest for the image produced for ``version``.
+
+    The digest covers exactly what determines the built image content for a
+    given base:
+      * the effective version (what selects the patch set),
+      * every in-range patch: its id, severity, vllm range, target, guard, and
+        the sha256 of its diff body (the actual bytes that get applied),
+      * the Dockerfile bytes (they drive COPY/RUN/LABEL),
+      * an optional base_ref (the upstream image digest, when supplied) so a
+        base-image update also changes the digest.
+    Out-of-range patches are omitted: they apply nothing, so they must not
+    perturb the digest. Two versions that end up with identical in-range patch
+    bodies + Dockerfile produce identical digests.
+    """
+    eff = _effective_version(version)
+    kind, ver = normalize(eff)
+    h = hashlib.sha256()
+    h.update(b"vllm-image-digest/v1\n")
+    h.update(eff.encode())
+    h.update(b"\nbase:" + (base_ref or "").encode() + b"\n")
+    for pf in sorted(PATCH_DIR.glob("*.patch"), key=lambda p: p.name):
+        try:
+            meta, diff = parse_patch_file(pf)
+        except PatchError:
+            continue
+        if not in_range((kind, ver), meta["vllm"]):
+            continue  # applies nothing -> not part of image content
+        blob = hashlib.sha256()
+        blob.update(pf.stem.encode())
+        blob.update(b"\0" + meta.get("severity", "required").encode())
+        blob.update(b"\0" + meta.get("vllm", "*").encode())
+        blob.update(b"\0" + (meta.get("target") or "").encode())
+        blob.update(b"\0" + (meta.get("guard-must-contain") or "").encode())
+        blob.update(b"\0diff\0" + diff.encode())
+        h.update(blob.digest())
+    dockerfile = HERE / "Dockerfile"
+    if dockerfile.is_file():
+        h.update(b"dockerfile\0" + dockerfile.read_bytes())
+    return h.hexdigest()
 
 
 # ---------------------------------------------------------------- manifest
@@ -308,10 +369,31 @@ def evaluate(root, dry_run_only):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("action", choices=("check", "apply", "report"))
+    ap.add_argument("action", choices=("check", "apply", "report", "digest"))
     ap.add_argument("--root", default=os.environ.get(
         "PATCH_VLLM_ROOT", "/usr/local/lib/python3.12/dist-packages"))
+    ap.add_argument("--version", default=None,
+                    help="digest: version to compute for (default: detected)")
+    ap.add_argument("--base", default="",
+                    help="digest: upstream base image ref/digest to fold in")
     args, tail = ap.parse_known_args(argv)
+
+    if args.action == "digest":
+        version = args.version or detect_version(Path(args.root))
+        if not version:
+            version = os.environ.get("PATCH_VLLM_VERSION", "")
+        if not version:
+            print("digest: no version (pass --version or set PATCH_VLLM_VERSION)",
+                  file=sys.stderr)
+            return 2
+        d = compute_digest(version, base_ref=args.base)
+        if tail and tail[0] == "--json":
+            print(json.dumps({"version": version,
+                              "effective": _effective_version(version),
+                              "digest": d}))
+        else:
+            print(d)
+        return 0
 
     report = evaluate(Path(args.root), dry_run_only=args.action != "apply")
     if args.action == "report":

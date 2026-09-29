@@ -89,6 +89,7 @@ python3 patches/apply.py check  --root /usr/local/lib/python3.12/dist-packages
 python3 patches/apply.py apply  --root <site-packages>
 python3 patches/apply.py apply  --root <site-packages> -- vllm serve ...
 python3 patches/apply.py report --root <site-packages>
+python3 patches/apply.py digest --version 0.30.0   # content hash (see below)
 ```
 
 ## Docker image + GitHub registry
@@ -99,13 +100,44 @@ report into an image label. `.github/workflows/build-image.yml` builds
 and pushes to ghcr.io on every change under `patches/` and on demand:
 
 ```
-ghcr.io/prem-research/vllm:<vllm-version>-cc-<git-sha>
+ghcr.io/prem-research/vllm:<vllm-version>-cc-<digest>
 ghcr.io/prem-research/vllm:<vllm-version>-cc-latest
 ```
 
 i.e. the image for v0.30.0 is
-`ghcr.io/prem-research/vllm:0.30.0-cc-<git-sha>` plus the `-cc-latest`
+`ghcr.io/prem-research/vllm:0.30.0-cc-<digest>` plus the `-cc-latest`
 alias.
+
+### Rebuild deduplication (content digest)
+
+The tag is **not** the git sha — it is a *content digest* of exactly what
+determines the built image for that version: the in-range patch bodies (by
+sha256), their ranges/guards, the Dockerfile, and the base + nightly hint.
+Compute it with:
+
+```
+python3 patches/apply.py digest --version 0.30.0 --base vllm/vllm-openai:v0.30.0
+# -> 64-hex digest
+python3 patches/apply.py digest --version 0.30.0 --json
+```
+
+Properties (all unit-checked):
+
+- **Deterministic** — same inputs, same digest, every run.
+- **Content-sensitive** — editing an in-range patch's diff body (or the
+  Dockerfile) changes the digest.
+- **Per-version** — a patch that is out of range for a version is omitted,
+  so editing it does *not* change that version's digest.
+- **Header comments don't count** — only the applied diff body + the four
+  gating fields (severity/vllm/target/guard) are hashed, not provenance
+  comments.
+
+The build workflow computes the digest in the `resolve` job, tags the image
+`-cc-<digest>`, and **skips the build entirely if that tag already exists**
+(`docker buildx imagetools inspect`). So a push that doesn't change the
+patch set for a given version reuses the existing image instead of
+rebuilding and re-pushing identical bytes. Changing any in-range patch (or
+the Dockerfile) mints a new digest and triggers a real rebuild.
 
 **Which versions get built** is a one-line list in the workflow:
 

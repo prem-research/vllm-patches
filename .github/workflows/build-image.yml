@@ -42,7 +42,7 @@ jobs:
           INPUT_VLLM_BASE_NIGHTLY_AS: ${{ inputs.nightly_as }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib
+          import json, os, pathlib, subprocess, sys
           manual = os.environ.get("INPUT_VLLM_BASE", "").strip()
           if manual:
               entries = [manual]
@@ -56,8 +56,20 @@ jobs:
               # PATCH_NIGHTLY_AS to declare the release line it stands in for;
               # otherwise range-gated patches are skipped (build still ok if
               # no required patch targets that line).
-              out.append({"base": b, "ver": ver,
-                          "nightly_as": os.environ.get("INPUT_VLLM_BASE_NIGHTLY_AS", "")})
+              nightly_as = os.environ.get("INPUT_VLLM_BASE_NIGHTLY_AS", "")
+              # Content digest of the patch set that applies for this version.
+              # Stable across rebuilds unless an in-range patch (or the
+              # Dockerfile) changes -> lets the build arm skip a no-op push.
+              env = dict(os.environ)
+              if nightly_as:
+                  env["PATCH_NIGHTLY_AS"] = nightly_as
+              r = subprocess.run(
+                  [sys.executable, "patches/apply.py", "digest",
+                   "--version", ver, "--base", b],
+                  capture_output=True, text=True, env=env)
+              digest = r.stdout.strip() if r.returncode == 0 else "unknown"
+              out.append({"base": b, "ver": ver, "nightly_as": nightly_as,
+                          "digest": digest})
           pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a").write(
               f"bases={json.dumps(out)}\n")
           print("building:", json.dumps(out))
@@ -84,7 +96,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check whether this exact image content was already built
+        id: dup
+        run: |
+          REG="ghcr.io/${{ github.repository }}"
+          TAG="${REG}:${{ matrix.item.ver }}-cc-${{ matrix.item.digest }}"
+          if docker buildx imagetools inspect "$TAG" >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "unchanged content ($TAG exists); skipping build"
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+            echo "new content; building"
+          fi
+
       - name: Build and push
+        if: steps.dup.outputs.already != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -96,13 +122,14 @@ jobs:
             PATCH_NIGHTLY_AS=${{ matrix.item.nightly_as }}
             PATCH_GIT_REVISION=${{ github.sha }}
           tags: |
-            ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ github.sha }}
+            ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ matrix.item.digest }}
             ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-latest
             ${{ inputs.extra_tags }}
 
       - name: Show the patch report baked into the image
+        if: steps.dup.outputs.already != 'true'
         run: |
           docker buildx imagetools inspect \
-            "ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ github.sha }}" \
+            "ghcr.io/${{ github.repository }}:${{ matrix.item.ver }}-cc-${{ matrix.item.digest }}" \
             --format '{{json .Image}}' \
             | python3 -c 'import json, sys; d = json.load(sys.stdin); img = d.get("linux/amd64", d); print(json.dumps(img.get("config", {}).get("Labels", {}), indent=2))'
