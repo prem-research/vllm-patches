@@ -28,8 +28,10 @@ Usage:
                                           #   (extra args are passed on)
     python3 apply.py report  [--root DIR]   # print JSON state report
 
---root is the directory that contains ``vllm/`` (default:
-/usr/local/lib/python3.12/dist-packages).
+--root is the directory that contains ``vllm/``. If omitted (or the given
+dir has no vllm/), it is auto-detected: first via the interpreter's location
+of the installed vllm module, then the interpreter's own site-packages. No
+path or python version is hardcoded.
 
 Exit codes: 0 ok, 1 a required patch failed, 2 usage error.
 """
@@ -157,6 +159,55 @@ def detect_version(root):
         if m:
             return m.group(1)
     return None
+
+
+def _interpreter_site_packages():
+    """First site-packages/dist-packages dir of the running interpreter.
+
+    Derived from sysconfig (not a hardcoded path), so it tracks whatever
+    python is actually running -- 3.12, 3.13, conda, uv, etc. -- and its real
+    install scheme.
+    """
+    import sysconfig
+    for key in ("purelib", "platlib"):
+        p = sysconfig.get_paths().get(key)
+        if p and Path(p).is_dir():
+            return Path(p)
+    # Last resort: the standard layout under the interpreter prefix.
+    import sys
+    return Path(sys.prefix) / "lib" / "python%s" % sys.version_info[:2] / "site-packages"
+
+
+def resolve_root(hint):
+    """Return the directory that contains the installed ``vllm/`` package.
+
+    Order of preference:
+      1. ``hint`` (user --root / PATCH_VLLM_ROOT) if it contains a vllm package.
+      2. Auto-discovered via the interpreter: locate the vllm module without
+         importing it (find_spec) and use its site-packages parent. This handles
+         uv-managed / conda / non-Debian layouts.
+      3. The running interpreter's own site-packages (from sysconfig), so no
+         version or path is hardcoded.
+      4. ``hint`` unchanged, as a last resort.
+    """
+    hint = Path(hint) if hint else None
+    if hint and (hint / "vllm").is_dir():
+        return hint
+    # find_spec locates the package file without importing vllm's heavy deps.
+    probe = (
+        "import importlib.util, os\n"
+        "s = importlib.util.find_spec('vllm')\n"
+        "if s is not None and s.origin:\n"
+        "    print(os.path.dirname(os.path.dirname(s.origin)))\n"
+    )
+    r = run([sys.executable, "-c", probe])
+    cand = r.stdout.strip()
+    if r.returncode == 0 and cand and (Path(cand) / "vllm").is_dir():
+        return Path(cand)
+    site = _interpreter_site_packages()
+    if (site / "vllm").is_dir():
+        return site
+    return hint if hint else site
 
 
 # ---------------------------------------------------------------- digest
@@ -376,16 +427,19 @@ def evaluate(root, dry_run_only):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("action", choices=("check", "apply", "report", "digest"))
-    ap.add_argument("--root", default=os.environ.get(
-        "PATCH_VLLM_ROOT", "/usr/local/lib/python3.12/dist-packages"))
+    ap.add_argument("--root", default=os.environ.get("PATCH_VLLM_ROOT", ""),
+                    help="dir containing the vllm package; auto-detected if "
+                         "empty or the given dir has no vllm/")
     ap.add_argument("--version", default=None,
                     help="digest: version to compute for (default: detected)")
     ap.add_argument("--base", default="",
                     help="digest: upstream base image ref/digest to fold in")
     args, tail = ap.parse_known_args(argv)
 
+    root = resolve_root(args.root)
+
     if args.action == "digest":
-        version = args.version or detect_version(Path(args.root))
+        version = args.version or detect_version(root)
         if not version:
             version = os.environ.get("PATCH_VLLM_VERSION", "")
         if not version:
@@ -401,7 +455,7 @@ def main(argv=None):
             print(d)
         return 0
 
-    report = evaluate(Path(args.root), dry_run_only=args.action != "apply")
+    report = evaluate(root, dry_run_only=args.action != "apply")
     if args.action == "report":
         # machine-readable: pure JSON on stdout, human summary on stderr
         for p in report["patches"]:
