@@ -1,0 +1,22 @@
+# patch: dynamic-mamba-capture-widths
+# severity: required
+# vllm: ">=0.30.0 <0.31.0"
+# target: vllm/v1/attention/backends/mamba_attn.py
+# guard-must-contain: "assert m.max_query_len == 1 + self.num_spec_tokens"
+# Enabled by a dynamic speculative schedule.
+--- a/vllm/v1/attention/backends/mamba_attn.py
++++ b/vllm/v1/attention/backends/mamba_attn.py
+@@ -241,7 +241,12 @@
+             "Make sure all cudagraph capture sizes <= max_num_seq."
+         )
+ 
+-        assert m.max_query_len == 1 + self.num_spec_tokens  # decode-only
++        if self.speculative_config and self.speculative_config.uses_dynamic_speculative_decoding():
++            widths = {1 + min(self.num_spec_tokens, k) for _, _, k in
++                      self.speculative_config.num_speculative_tokens_per_batch_size}
++            assert m.max_query_len in widths, "Capture width not in dynamic draft schedule"
++        else:
++            assert m.max_query_len == 1 + self.num_spec_tokens  # decode-only
+ 
+         num_accepted_tokens = None
+         if self.num_spec_tokens > 0:

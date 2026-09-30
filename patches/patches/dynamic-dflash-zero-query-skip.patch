@@ -1,0 +1,29 @@
+# patch: dynamic-dflash-zero-query-skip
+# severity: required
+# vllm: ">=0.30.0 <0.31.0"
+# target: vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+# guard-must-contain: "self._build_uniform_batch_dp_sync(dp_sync, num_reqs, self.num_query_per_req)"
+# Enabled by a dynamic speculative schedule.
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -425,6 +425,20 @@
+             self.context_positions[:num_target_tokens],
+             context_slots,
+         )
++
++        schedule = self.speculative_config.num_speculative_tokens_per_batch_size
++        if schedule and not dummy_run and self.dp_size == 1:
++            k = self.num_speculative_steps
++            for start, end, depth in schedule:
++                if num_reqs >= start:
++                    k = min(self.num_speculative_steps, depth)
++            if k == 0:
++                if not getattr(self, "_cc_logged_zero_depth", False):
++                    logger.info("CC adaptive DFlash: skip query forward at batch=%d; context KV retained", num_reqs)
++                    self._cc_logged_zero_depth = True
++                # The scheduler discards drafts in this range. Keep the context
++                # insertion above, but omit the query-model forward pass.
++                return self.draft_tokens[:num_reqs]
+ 
+         batch_sync, num_batch_tokens = (
+             self._build_uniform_batch_dp_sync(dp_sync, num_reqs, self.num_query_per_req)

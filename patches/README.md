@@ -34,7 +34,7 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 
 ## Current patch set
 
-8 patches: 6 `required` (a failure fails the build), 2 `advisory`
+11 patches: 9 `required` (a failure fails the build), 2 `advisory`
 (best-effort; a failure is reported but not fatal).
 
 | patch                          | sev      | vllm range         | target file                                   | env gate                          | what it does |
@@ -45,8 +45,11 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 | `cc-cache-idx-mapping`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_CACHE_IDX_MAPPING=1`     | reuse the request-index mapping device tensor when unchanged, skipping a per-step H2D |
 | `cc-dynamic-metadata-h2d`      | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_DYNAMIC_H2D=1`           | stage CPU-owned request/logits/query-index metadata on a separate stream, guarded by a completion event |
 | `cc-trtllm-ar8-workspace`      | required | `>=0.30.0 <0.31.0` | `distributed/device_communicators/flashinfer_all_reduce.py` | `VLLM_CC_FI_AR_MAX_MIB=8` | bound the standalone TRT-LLM all-reduce allocation and dispatch cutoff to 8 MiB |
+| `cc-sampling-metadata-cache`   | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/buffer_utils.py`               | `VLLM_CC_CACHE_SAMPLING_METADATA=1` + `VLLM_CC_CACHE_READONLY_METADATA=1` | cache sixteen unchanged CPU-owned, GPU-read-only sampling/scalar/count arrays instead of re-uploading them every step |
 | `cc-bounced-output-copy`       | advisory | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_BOUNCED_OUTPUT_COPY=1`   | allocate independent output buffers for the final D2H; shared reuse removed for correctness (perf-only; low standalone payoff — see note below) |
 | `cc-h2d-pinned-check`          | advisory | `>=0.30.0 <0.31.0` | `utils/torch_utils.py`                        | — (auto)                          | make `async_tensor_h2d`'s `non_blocking` reflect whether the source is *actually* pinned, so a CC-silently-unpinned buffer does a correct (blocking) copy instead of a mislabeled async one (perf-only) |
+| `dynamic-mamba-capture-widths` | required | `>=0.30.0 <0.31.0` | `v1/attention/backends/mamba_attn.py`         | — (auto)                          | permit widths from the configured dynamic schedule during Mamba full-graph capture |
+| `dynamic-dflash-zero-query-skip` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/spec_decode/dflash/speculator.py` | — (auto)                        | for DP1 zero-depth batches, preserve context K/V insertion and skip query-model drafting (see qualification limits below) |
 
 ### Sampling metadata cache
 
@@ -107,6 +110,10 @@ Run these separately from throughput measurement. The test explicitly retires
 GPU readers before reusing its test slots; it does not replace production's
 reader-retirement contract. It requires the CC explicit-copy fallback.
 
+The experimental follow-up adds two required, version-guarded patches:
+
+- `dynamic-mamba-capture-widths`: permits widths from the configured dynamic schedule during Mamba full-graph capture.
+- `dynamic-dflash-zero-query-skip`: for DP1 zero-depth batches, preserves context K/V insertion and skips query-model drafting. Requires the qualification limits below.
 
 ### Env-var convention
 
@@ -119,11 +126,13 @@ as one namespace:
 | `VLLM_CC_DEFER_OUTPUT_COPY=1`   | `cc-defer-output-copy`  | defer the blocking sampled-token D2H to the output thread |
 | `VLLM_CC_STAGED_H2D=1`          | `cc-staged-h2d`         | route H2D through double-buffered staging on a prep stream |
 | `VLLM_CC_CACHE_IDX_MAPPING=1`   | `cc-cache-idx-mapping`  | reuse the request-index mapping tensor when unchanged |
+| `VLLM_CC_CACHE_SAMPLING_METADATA=1` | `cc-sampling-metadata-cache` | cache the five `SamplingStates` arrays instead of re-uploading them every step |
+| `VLLM_CC_CACHE_READONLY_METADATA=1` | `cc-sampling-metadata-cache` | additionally cache ten sampler scalar/count arrays and the block-count array (sixteen fields total) |
 | `VLLM_CC_DYNAMIC_H2D=1`         | `cc-dynamic-metadata-h2d` | stage request/logits/query metadata independently of queued compute |
 | `VLLM_CC_FI_AR_MAX_MIB=8`       | `cc-trtllm-ar8-workspace` | bound the TRT-LLM standalone all-reduce to 8 MiB |
 | `VLLM_CC_BOUNCED_OUTPUT_COPY=1` | `cc-bounced-output-copy` | allocate independent output buffers for the final D2H; shared reuse removed for correctness |
 
-All gates are opt-in: with the var unset the patch still applies but its
+Environment gates are opt-in: with the var unset the patch still applies but its
 runtime behavior is a no-op, so the base vLLM path is untouched. The two
 `— (auto)` patches need no env var: they key off CC detection (57404) or run
 unconditionally with no behavior change when the underlying condition is absent
@@ -344,3 +353,33 @@ exec'ing, which lets a deployment run on the unmodified official image.
    confirm the idempotent path.
 4. Commit. The next build-image run ships it; the content digest changes and
    the workflow mints a new `-cc-<digest>` tag.
+
+
+## Experimental adaptive DFlash
+
+A dynamic speculative schedule lets the draft depth vary with batch size
+(`num_speculative_tokens_per_batch_size`).
+The stock code assumes a fixed depth in two places,
+so a dynamic schedule either fails at startup or wastes
+work at runtime. Two follow-up patches address that.
+
+**Fixed capture width.** Mamba full-graph capture asserts every captured graph
+has the single width implied by the configured draft depth. A dynamic schedule
+captures one graph per distinct depth, so capture aborts on the second width.
+`dynamic-mamba-capture-widths` replaces the fixed assertion with a check
+against the set of widths the configured schedule can produce, so capture
+accepts each depth it must cover. With no dynamic schedule the original
+single-width assertion still applies.
+
+**Wasted query forward at zero depth.** When the schedule maps a batch range to
+depth zero, the scheduler discards the drafts for that range, but the drafter
+still runs a query-model forward whose output is thrown away. For DP1 batches
+in that range, `dynamic-dflash-zero-query-skip` keeps the context K/V insertion
+and skips the query forward, returning an empty draft. The context state needed
+by later steps is retained; only the discarded query pass is removed.
+
+Both patches are experimental and version-guarded to `>=0.30.0 <0.31.0`. They
+apply unconditionally (no env gate) but short-circuit to the stock path when no
+dynamic schedule is configured, so fixed-depth deployments are unaffected.
+Validation covers TP8/DP1, async scheduling, unstructured short-chat on a
+single FP8 model family; structured output and DP>1 are not qualified.
