@@ -48,6 +48,66 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 | `cc-bounced-output-copy`       | advisory | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_BOUNCED_OUTPUT_COPY=1`   | allocate independent output buffers for the final D2H; shared reuse removed for correctness (perf-only; low standalone payoff — see note below) |
 | `cc-h2d-pinned-check`          | advisory | `>=0.30.0 <0.31.0` | `utils/torch_utils.py`                        | — (auto)                          | make `async_tensor_h2d`'s `non_blocking` reflect whether the source is *actually* pinned, so a CC-silently-unpinned buffer does a correct (blocking) copy instead of a mislabeled async one (perf-only) |
 
+### Sampling metadata cache
+
+**Problem.** Under GPU Confidential Computing, every scheduling step re-uploads
+a fixed set of CPU-owned sampling/scalar/count arrays to the GPU even when
+nothing changed. With UVA available these uploads are a cheap host-pointer
+handoff; under CC they become synchronous pageable H2D copies on the main
+thread, paid once per step regardless of batch size or speculative draft depth.
+The cost is present with any DFlash configuration and with no DFlash at all.
+
+**Culprit.** `NonUvaBuffer.uva` issues `self._uva[:n].copy_(self.cpu[:n])` — a
+blocking copy with no dirty check — and vLLM's `apply_staged_writes` calls it
+unconditionally for sixteen fields each step: the sampler scalars (temperature,
+top-p, top-k, min-p, seeds), the penalties (repetition, frequency, presence),
+the logit-bias/allowed-token and stop-metadata counts, bad-word counts,
+requested-logprob counts, and the two-dimensional block-count array.
+`thinking_token_budget` is already dirty-gated upstream and is not part of this
+set.
+
+**Fix.** The patch wraps `NonUvaBuffer.uva` with a content-signature cache. Each
+pool slot keeps an immutable byte snapshot of the last uploaded value plus a
+CUDA publication event. When an array is unchanged, the cached GPU buffer is
+reused after the reader waits on the publication event instead of copying again;
+when it changes, the normal copy path runs. CUDA graph capture disables the
+cache and uses the copy path, unmarked buffers are untouched, and the buffer
+pool's reader-retirement contract is preserved.
+
+Two opt-in gates control it:
+
+- `VLLM_CC_CACHE_SAMPLING_METADATA=1` — the five `SamplingStates` arrays
+  (temperature, top-p, top-k, min-p, seeds).
+- `VLLM_CC_CACHE_READONLY_METADATA=1` — additionally the ten sampler
+  scalar/count arrays and the two-dimensional block-count array (sixteen fields
+  total).
+
+It must not be enabled on GPU-written state or used as a blanket cache for all
+metadata, and a grown or replaced slot starts uncached. GPU-written histograms
+and block-table destinations are not cached; independently staged token, bias
+and block-table payload writes are unchanged.
+
+CPU ownership checks for the exact patch code:
+
+```sh
+python3 -m unittest discover -s patches/tests -v
+```
+
+These checks do not validate CUDA execution or prove a serving speedup.
+
+Actual CUDA value checks, same-count payload replacement, row clearing and
+two-group block growth/overwrite can be repeated inside the patched image:
+
+```sh
+VLLM_CC_CACHE_SAMPLING_METADATA=1 VLLM_CC_CACHE_READONLY_METADATA=1 \
+  python3 patches/tests/check_sampling_cache_cuda.py
+```
+
+Run these separately from throughput measurement. The test explicitly retires
+GPU readers before reusing its test slots; it does not replace production's
+reader-retirement contract. It requires the CC explicit-copy fallback.
+
+
 ### Env-var convention
 
 Every correctness gate in this patch set uses the `VLLM_CC_` prefix. Use it for
