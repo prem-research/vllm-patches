@@ -1,0 +1,42 @@
+# patch: cc-bounced-output-copy
+# severity: advisory
+# vllm: ">=0.30.0 <0.31.0"
+# target: vllm/v1/worker/gpu/async_utils.py
+# guard-must-contain: "def async_copy_to_np(x: torch.Tensor) -> np.ndarray:"
+# Independent output storage; shared-buffer reuse removed for correctness.
+# Opt-in VLLM_CC_BOUNCED_OUTPUT_COPY=1. No reuse speedup is claimed.
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import contextlib
++import os
+ from collections.abc import Iterator
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING
+@@ -250,7 +251,24 @@
+         return self.model_runner_output
+ 
+ 
++def _cc_bounce_enabled() -> bool:
++    if os.environ.get("VLLM_CC_BOUNCED_OUTPUT_COPY") != "1":
++        return False
++    try:
++        from flashinfer.utils import is_confidential_compute
++        return is_confidential_compute()
++    except Exception:
++        return False
++
++
+ def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
++    if _cc_bounce_enabled() and x.device.type == "cuda":
++        # Each returned array owns independent storage. A global per-device
++        # buffer aliases token IDs, counts and in-flight output objects.
++        # Reuse requires an explicit consumer-retirement protocol first.
++        dst = torch.empty(x.shape, dtype=x.dtype, device="cpu", pin_memory=True)
++        dst.copy_(x, non_blocking=True)
++        return dst.numpy()
+     return x.to("cpu", non_blocking=True).numpy()
+ 
+ 

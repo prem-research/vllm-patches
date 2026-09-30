@@ -11,25 +11,22 @@
 # output features (logprobs, sampling-mask, routed experts, prompt logprobs,
 # EP fault) force the established path.
 #
+# Uses a function-local `import os` to avoid colliding with other patches that
+# add a module-level import to this same file (e.g. cc-bounced-output-copy).
+#
 --- a/vllm/v1/worker/gpu/async_utils.py
 +++ b/vllm/v1/worker/gpu/async_utils.py
-@@ -1,6 +1,7 @@
- # SPDX-License-Identifier: Apache-2.0
- # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
- import contextlib
-+import os
- from collections.abc import Iterator
- from dataclasses import dataclass, field
- from typing import TYPE_CHECKING
-@@ -133,6 +134,33 @@
+@@ -133,6 +133,35 @@ class AsyncOutput(AsyncModelRunnerOutput):
          # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
          self.copy_event = torch.cuda.Event(blocking=True)
          self._has_fault: torch.Tensor | None = None
 +        # Experimental CC path: preserve graph-buffer values before later steps
 +        # reuse them, then let the existing output consumer issue blocking D2H.
 +        # Keep uncommon output features on the established path for this trial.
++        import os as _cc_os
++
 +        self._cc_deferred = (
-+            os.environ.get("VLLM_CC_DEFER_OUTPUT_COPY") == "1"
++            _cc_os.environ.get("VLLM_CC_DEFER_OUTPUT_COPY") == "1"
 +            and sampler_output.logprobs_tensors is None
 +            and sampler_output.sampling_mask_tensors is None
 +            and routed_experts is None
@@ -55,7 +52,7 @@
  
          with stream(copy_stream, main_stream):
              copy_stream.wait_stream(main_stream)
-@@ -165,6 +193,21 @@
+@@ -165,6 +194,21 @@ class AsyncOutput(AsyncModelRunnerOutput):
              self.copy_event.record(copy_stream)
  
      def get_output(self) -> ModelRunnerOutput:
