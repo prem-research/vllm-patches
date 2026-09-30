@@ -21,9 +21,9 @@ The engine, patches, tests, and build workflow all live in this repo.
 
 ```
 patches/apply.py            # the patch engine (GNU patch + git, pure-Python fallback)
-patches/patches/*.patch     # 8 patches (6 required, 2 advisory), version-gated
+patches/patches/*.patch     # 11 patches (9 required, 2 advisory), version-gated
 patches/Dockerfile          # official vLLM image + this set -> ghcr image
-patches/tests/              # test_apply.py, test_dynamic_sd.py
+patches/tests/              # integration tests
 .github/workflows/build-image.yml   # build + push, deduped by content digest
 ```
 
