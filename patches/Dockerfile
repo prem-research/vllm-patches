@@ -27,4 +27,9 @@ RUN set -eu \
               exit 1; } ) \
     && echo "=== patch report ===" \
     && python3 /opt/patches/apply.py report $ROOT_ARGS 2>&1 >/opt/patch-report.json \
+    && VLLM_PKG="${VLLM_ROOT:+$VLLM_ROOT/vllm}" \
+    && VLLM_PKG="${VLLM_PKG:-$(python3 -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("vllm").origin))')}" \
+    && MOE_DIR="$VLLM_PKG/model_executor/layers/fused_moe/configs" \
+    && { test -d "$MOE_DIR" || { echo "fused_moe configs dir not found: $MOE_DIR"; exit 1; }; } \
+    && cp -v /opt/patches/moe-configs/*.json "$MOE_DIR"/ \
     && rm -rf /opt/patches

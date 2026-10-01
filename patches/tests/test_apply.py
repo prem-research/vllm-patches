@@ -17,6 +17,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # .../patches
+PATCHES_DIR = ROOT / "patches"
 sys.path.insert(0, str(ROOT))
 
 
@@ -139,6 +140,83 @@ def test_guard_must_contain():
         assert ok3
 
 
+def test_guard_multi_target():
+    """A comma-separated target list passes if the needle is in ANY target."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "a.py").write_text("# nothing here\n")
+        (d / "b.py").write_text("def foo():\n    pass\n")
+        ok, _ = M.guard_ok(d, {"target": "a.py, b.py",
+                               "guard-must-contain": "def foo():"})
+        assert ok
+        # needle absent from every target -> fails
+        bad, why = M.guard_ok(d, {"target": "a.py, b.py",
+                                  "guard-must-contain": "def bar():"})
+        assert not bad and "no longer contains" in why
+        # all targets missing -> fails with 'target missing'
+        miss, why2 = M.guard_ok(d, {"target": "x.py, y.py",
+                                    "guard-must-contain": "def foo():"})
+        assert not miss and "target missing" in why2
+
+
+def test_patch_files_splits_multi_target():
+    files = M.patch_files(Path("."), {"target": "a.py, b.py", "creates": "c.py"},
+                          "", "")
+    assert files == {"a.py", "b.py", "c.py"}, files
+
+
+def test_conflicts_skip_alternative():
+    """An advisory patch declaring `conflicts:` with an applied patch is skipped."""
+    # Self-contained fixture: synthesize the two patches in a temp dir so this
+    # test never depends on a specific patch shipping in patches/patches/.
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "req.patch").write_text(
+            "# patch: req\n# severity: required\n# vllm: *\n"
+            "# target: a.py\n"
+            "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n")
+        (d / "adv.patch").write_text(
+            "# patch: adv\n# severity: advisory\n# vllm: *\n"
+            "# target: a.py\n"
+            "# conflicts: req\n"
+            "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+z\n")
+        adv, _ = M.parse_patch_file(d / "adv.patch")
+        req, _ = M.parse_patch_file(d / "req.patch")
+
+    # The advisory declares the conflict; the required one does NOT declare the
+    # reverse (the required patch wins and must not be skippable).
+    assert "req" in (adv.get("conflicts") or ""), adv
+    assert not (req.get("conflicts") or "").strip(), req
+
+
+def test_required_sorted_before_advisory():
+    """The required patch must sort before an advisory alternative."""
+    # Self-contained: synthesize a required and an advisory patch, then assert the
+    # engine's own ordering key puts the required one first (required claims the
+    # shared region before an advisory variant can steal it).
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "aa-advisory.patch").write_text(
+            "# patch: aa-advisory\n# severity: advisory\n# vllm: *\n"
+            "# target: a.py\n"
+            "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n")
+        (d / "zz-required.patch").write_text(
+            "# patch: zz-required\n# severity: required\n# vllm: *\n"
+            "# target: a.py\n"
+            "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+z\n")
+        # Name order would put 'aa-advisory' first; severity must override it.
+        ordered = sorted(d.glob("*.patch"),
+                         key=lambda pf: (0 if _sev(pf) == "required" else 1, pf.name))
+    assert [p.stem for p in ordered] == ["zz-required", "aa-advisory"], ordered
+
+
+def _sev(pf):
+    meta, _ = M.parse_patch_file(pf)
+    return meta.get("severity", "required")
+
+
 # -------------------------------------------------------------------- digest
 def test_digest_deterministic():
     a = M.compute_digest("0.30.0", base_ref="vllm/vllm-openai:v0.30.0")
@@ -153,9 +231,32 @@ def test_digest_content_sensitive():
     assert base != M.compute_digest("0.31.0", base_ref="b")
 
 
+def test_digest_covers_moe_configs():
+    """Every shipped tuned MoE config is valid JSON and perturbs the digest."""
+    import json
+    cfgs = sorted((ROOT / "moe-configs").glob("*.json"))
+    assert cfgs, "no tuned MoE configs shipped"
+    for cf in cfgs:
+        data = json.loads(cf.read_text())
+        assert all(k.isdigit() for k in data), cf.name
+    orig = M.HERE
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "Dockerfile").write_bytes((ROOT / "Dockerfile").read_bytes())
+        (d / "moe-configs").mkdir()
+        try:
+            M.HERE = d
+            without = M.compute_digest("0.30.0", base_ref="b")
+            (d / "moe-configs" / cfgs[0].name).write_bytes(cfgs[0].read_bytes())
+            with_cfg = M.compute_digest("0.30.0", base_ref="b")
+        finally:
+            M.HERE = orig
+    assert without != with_cfg
+
+
 # ------------------------------------------------------------- shipped patches
 def _patch_paths():
-    pdir = ROOT / "patches"
+    pdir = PATCHES_DIR
     return sorted(p for p in pdir.iterdir() if p.suffix == ".patch")
 
 

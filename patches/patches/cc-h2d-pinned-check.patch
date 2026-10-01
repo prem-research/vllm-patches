@@ -4,18 +4,37 @@
 # target: vllm/utils/torch_utils.py
 # guard-must-contain: "return t.to(device=device, dtype=dtype, non_blocking=True)"
 #
-# CC honest async H2D. async_tensor_h2d stages small input tensors into a
-# pin_memory=True buffer and copies with non_blocking=True. Under GPU
-# Confidential Computing pin_memory=True can silently yield an UNPINNED
-# tensor; a non_blocking H2D from pageable memory then degrades to a BLOCKING
-# copy with no error or log (the "async" path stops being async). This makes
-# non_blocking reflect whether the source is actually pinned, so the copy is
-# honest (a blocking pageable copy is correct; a mislabeled async one is not).
-# Advisory: perf-only, no correctness impact; the data always lands correctly.
+# CC honest / non-wasteful async H2D. async_tensor_h2d stages small input
+# tensors into a pin_memory=True buffer and copies with non_blocking=True.
+# Under GPU Confidential Computing pin_memory=True can silently yield an
+# UNPINNED tensor (live-verified: torch.empty(pin_memory=True).is_pinned()
+# == False under CC). Two consequences, both fixed here:
+#   1. The staged buffer is pageable, so it is a wasted CPU->CPU copy that
+#      does not make the H2D async (measured ~47us vs ~34us on a CC box).
+#      Fix: drop the staged tensor and keep the original when the pin did
+#      not take, removing the extra copy.
+#   2. A non_blocking H2D from pageable memory degrades to a BLOCKING copy
+#      with no error or log (the "async" path stops being async). Fix: make
+#      non_blocking reflect whether the source is actually pinned, so the
+#      copy is honest (a blocking pageable copy is correct).
+# Advisory: perf-only, no correctness impact; the data always lands
+# correctly and no CUDA call changes its semantics.
 #
 --- a/vllm/utils/torch_utils.py
 +++ b/vllm/utils/torch_utils.py
-@@ -725,11 +725,17 @@
+@@ -718,18 +718,28 @@
+         t = data
+         if PIN_MEMORY and not t.is_pinned():
+             # Stage in pinned, contiguous buffer to ensure fully async copy.
+-            t = torch.empty(
++            # Under CC, pin_memory=True can silently yield an UNPINNED tensor;
++            # the staged copy_ is then a wasted CPU->CPU copy that does not
++            # make the H2D async. Detect that and keep the original tensor.
++            staged = torch.empty(
+                 t.shape, dtype=dtype or t.dtype, device="cpu", pin_memory=True
+             ).copy_(t)
++            t = staged if staged.is_pinned() else t
+     else:
          t = torch.tensor(data, dtype=dtype, pin_memory=PIN_MEMORY, device="cpu")
      assert t.is_cpu
  

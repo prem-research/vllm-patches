@@ -237,6 +237,7 @@ def compute_digest(version, base_ref=""):
       * every in-range patch: its id, severity, vllm range, target, guard, and
         the sha256 of its diff body (the actual bytes that get applied),
       * the Dockerfile bytes (they drive COPY/RUN/LABEL),
+      * every tuned fused-MoE config under moe-configs/ (name + bytes),
       * an optional base_ref (the upstream image digest, when supplied) so a
         base-image update also changes the digest.
     Out-of-range patches are omitted: they apply nothing, so they must not
@@ -267,13 +268,16 @@ def compute_digest(version, base_ref=""):
     dockerfile = HERE / "Dockerfile"
     if dockerfile.is_file():
         h.update(b"dockerfile\0" + dockerfile.read_bytes())
+    # Tuned fused-MoE kernel configs are copied into the image verbatim.
+    for cf in sorted((HERE / "moe-configs").glob("*.json"), key=lambda p: p.name):
+        h.update(b"moe-config\0" + cf.name.encode() + b"\0" + cf.read_bytes())
     return h.hexdigest()
 
 
 # ---------------------------------------------------------------- manifest
 
 META_RE = re.compile(
-    r"^# (patch|severity|vllm|target|creates|guard-must-contain): (.*)$")
+    r"^# (patch|severity|vllm|target|creates|guard-must-contain|conflicts): (.*)$")
 
 
 def parse_patch_file(path):
@@ -526,15 +530,20 @@ def guard_ok(root, meta):
     needle = meta.get("guard-must-contain")
     if not needle or not meta.get("target"):
         return True, ""
-    path = root / meta["target"]
-    if not path.is_file():
+    # `target` may be a comma-separated list; the guard passes if the needle is
+    # present in ANY listed target (the pre-patch code still exists where an
+    # earlier non-conflicting patch could not have removed it).
+    targets = [t.strip() for t in meta["target"].split(",") if t.strip()]
+    missing = [t for t in targets if not (root / t).is_file()]
+    if len(missing) == len(targets):
         return False, f"target missing: {meta['target']}"
-    text = path.read_text(errors="replace")
-    if needle not in text:
-        return False, ("guard: target no longer contains the tested "
-                       "pre-patch code; upstream likely changed or merged "
-                       "this fix")
-    return True, ""
+    for t in targets:
+        p = root / t
+        if p.is_file() and needle in p.read_text(errors="replace"):
+            return True, ""
+    return False, ("guard: target no longer contains the tested "
+                   "pre-patch code; upstream likely changed or merged "
+                   "this fix")
 
 
 def py_compile_check(root, rel):
@@ -555,7 +564,10 @@ def patch_files(root, meta, diff, out):
     """
     files = set()
     if meta.get("target"):
-        files.add(meta["target"])
+        for t in meta["target"].split(","):
+            t = t.strip()
+            if t:
+                files.add(t)
     for c in (meta.get("creates") or "").split():
         if c:
             files.add(c)
@@ -611,18 +623,38 @@ def evaluate(root, dry_run_only):
     report = {"root": str(root), "vllm_version": version,
               "vllm_version_kind": kind,
               "dry_run": dry_run_only, "patches": [], "ok": True}
+    _applied_ids: set[str] = set()
+    _failed_required: set[str] = set()
     if kind == "unknown":
         report["ok"] = False
         report["error"] = (f"could not parse vLLM version {version!r}; "
                            f"set PATCH_VLLM_VERSION")
         return report
-    for pf in sorted(PATCH_DIR.glob("*.patch")):
+    def _order(pf):
+        # Required patches first, then advisory, then by name. Several patches
+        # rewrite the same function body (e.g. NonUvaBuffer.uva()); a required
+        # patch must claim the shared region before an advisory alternative so
+        # the advisory one skips cleanly instead of stealing it.
+        try:
+            sev, _ = parse_patch_file(pf)
+            rank = 0 if sev.get("severity", "required") == "required" else 1
+        except PatchError:
+            rank = 0
+        return (rank, pf.name)
+
+    for pf in sorted(PATCH_DIR.glob("*.patch"), key=_order):
         entry = {"id": pf.stem, "file": pf.name}
         try:
             meta, diff = parse_patch_file(pf)
             entry["severity"] = meta["severity"]
             entry["vllm"] = meta["vllm"]
-            if not in_range((kind, ver), meta["vllm"]):
+            conflicts = [c.strip() for c in (meta.get("conflicts") or "").split(",") if c.strip()]
+            active_conflicts = [c for c in conflicts if c in _applied_ids or c in _failed_required]
+            if active_conflicts:
+                entry["status"] = "skipped"
+                entry["reason"] = ("conflicts with applied/required patch: "
+                                   + ", ".join(active_conflicts))
+            elif not in_range((kind, ver), meta["vllm"]):
                 entry["status"] = "skipped"
                 entry["reason"] = f"vllm {version} outside {meta['vllm']}"
             else:
@@ -676,7 +708,10 @@ def evaluate(root, dry_run_only):
             entry["error"] = str(exc)
             entry.setdefault("severity", "required")
         report["patches"].append(entry)
+        if entry["status"] in ("applied", "already-applied"):
+            _applied_ids.add(entry["id"])
         if entry["status"] == "failed" and entry["severity"] == "required":
+            _failed_required.add(entry["id"])
             report["ok"] = False
     return report
 

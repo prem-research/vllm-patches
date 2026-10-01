@@ -26,6 +26,7 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 │   │   ├── cc-h2d-pinned-check.patch
 │   │   ├── cc-staged-h2d.patch
 │   │   └── cc-trtllm-ar8-workspace.patch
+│   ├── moe-configs/                # tuned fused-MoE kernel configs copied into the image
 │   ├── Dockerfile                  # official image + this set -> ghcr image
 │   └── README.md
 └── .github/workflows/
@@ -47,7 +48,7 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 | `cc-trtllm-ar8-workspace`      | required | `>=0.30.0 <0.31.0` | `distributed/device_communicators/flashinfer_all_reduce.py` | `VLLM_CC_FI_AR_MAX_MIB=8` | bound the standalone TRT-LLM all-reduce allocation and dispatch cutoff to 8 MiB |
 | `cc-sampling-metadata-cache`   | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/buffer_utils.py`               | `VLLM_CC_CACHE_SAMPLING_METADATA=1` + `VLLM_CC_CACHE_READONLY_METADATA=1` | cache sixteen unchanged CPU-owned, GPU-read-only sampling/scalar/count arrays instead of re-uploading them every step |
 | `cc-bounced-output-copy`       | advisory | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_BOUNCED_OUTPUT_COPY=1`   | allocate independent output buffers for the final D2H; shared reuse removed for correctness (perf-only; low standalone payoff — see note below) |
-| `cc-h2d-pinned-check`          | advisory | `>=0.30.0 <0.31.0` | `utils/torch_utils.py`                        | — (auto)                          | make `async_tensor_h2d`'s `non_blocking` reflect whether the source is *actually* pinned, so a CC-silently-unpinned buffer does a correct (blocking) copy instead of a mislabeled async one (perf-only) |
+| `cc-h2d-pinned-check`          | advisory | `>=0.30.0 <0.31.0` | `utils/torch_utils.py`                        | — (auto)                          | make `async_tensor_h2d` honest/non-wasteful under CC: drop the `pin_memory=True` staging buffer when the pin silently failed (removing a wasted CPU→CPU copy), and set `non_blocking` from the source's actual `is_pinned()` so a pageable H2D does a correct blocking copy instead of a mislabeled async one (perf-only) |
 | `dynamic-mamba-capture-widths` | required | `>=0.30.0 <0.31.0` | `v1/attention/backends/mamba_attn.py`         | — (auto)                          | permit widths from the configured dynamic schedule during Mamba full-graph capture |
 | `dynamic-dflash-zero-query-skip` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/spec_decode/dflash/speculator.py` | — (auto)                        | for DP1 zero-depth batches, preserve context K/V insertion and skip query-model drafting (see qualification limits below) |
 
@@ -108,7 +109,6 @@ VLLM_CC_CACHE_SAMPLING_METADATA=1 VLLM_CC_CACHE_READONLY_METADATA=1 \
 
 Run these separately from throughput measurement. The test explicitly retires
 GPU readers before reusing its test slots; it does not replace production's
-reader-retirement contract. It requires the CC explicit-copy fallback.
 
 The experimental follow-up adds two required, version-guarded patches:
 
@@ -137,6 +137,15 @@ runtime behavior is a no-op, so the base vLLM path is untouched. The two
 `— (auto)` patches need no env var: they key off CC detection (57404) or run
 unconditionally with no behavior change when the underlying condition is absent
 (cc-h2d-pinned-check).
+
+### Mutually exclusive patches (`# conflicts:`)
+
+- applies **required** patches before **advisory** ones.
+- **skips** a patch whose declared conflict has already been applied, with reason
+  `conflicts with applied/required patch: …` (exit code stays 0).
+
+So a single `python3 apply.py apply` on a clean tree applies the required
+patch and would cleanly skip any conflicting variant.
 
 ## Performance: dynamic speculative depth
 
@@ -248,7 +257,10 @@ python3 patches/apply.py digest --version 0.30.0   # content hash (see below)
 time (a failed required patch fails the build), bakes the JSON report into the
 image at `/opt/patch-report.json`, and **removes the patch engine and the
 `.patch` files** so the shipped image carries the patched source and the report
-only. `.github/workflows/build-image.yml` builds and pushes to ghcr.io on
+only. It also copies every `patches/moe-configs/*.json` (tuned fused-MoE Triton
+kernel configs) into vLLM's `model_executor/layers/fused_moe/configs/`, where
+vLLM picks them up automatically by filename; the build fails if that directory
+is missing. `.github/workflows/build-image.yml` builds and pushes to ghcr.io on
 every change under `patches/` and on demand:
 
 ```
@@ -263,7 +275,8 @@ i.e. the image for v0.30.0 is
 
 The tag is **not** the git sha — it is a *content digest* of exactly what
 determines the built image for that version: the in-range patch bodies (by
-sha256), their ranges/guards, the Dockerfile, and the base + nightly hint.
+sha256), their ranges/guards, the Dockerfile, the tuned MoE configs, and the
+base + nightly hint.
 Compute it with:
 
 ```
