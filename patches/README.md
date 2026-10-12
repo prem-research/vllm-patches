@@ -41,7 +41,7 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 | patch                          | sev      | vllm range         | target file                                   | env gate                          | what it does |
 |--------------------------------|----------|--------------------|-----------------------------------------------|-----------------------------------|--------------|
 | `57404-uva-coherence-fallback` | required | `>=0.30.0 <0.31.0` | `utils/platform_utils.py`                     | — (auto)                          | backport of vLLM #57404: probe pinned-memory UVA coherence, fall back to explicit copies under CC |
-| `cc-defer-output-copy`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_DEFER_OUTPUT_COPY=1`     | snapshot sampled-token/count/NaN on the main stream, defer the blocking D2H to the output thread |
+| `cc-defer-output-copy`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_DEFER_OUTPUT_COPY=1`     | snapshot all GPU output fields on the main stream, including logprobs, prompt logprobs, sampling masks, routed experts, and the EP fault flag; defer blocking D2H to the output thread |
 | `cc-staged-h2d`                | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/buffer_utils.py`               | `VLLM_CC_STAGED_H2D=1`            | route H2D through a double-buffered staging tensor on a prep stream to avoid racing the reader under CC |
 | `cc-cache-idx-mapping`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_CACHE_IDX_MAPPING=1`     | reuse the request-index mapping device tensor when unchanged, skipping a per-step H2D |
 | `cc-dynamic-metadata-h2d`      | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_DYNAMIC_H2D=1`           | stage CPU-owned request/logits/query-index metadata on a separate stream, guarded by a completion event |
@@ -123,7 +123,7 @@ as one namespace:
 
 | env var                         | patch                   | meaning |
 |---------------------------------|-------------------------|---------|
-| `VLLM_CC_DEFER_OUTPUT_COPY=1`   | `cc-defer-output-copy`  | defer the blocking sampled-token D2H to the output thread |
+| `VLLM_CC_DEFER_OUTPUT_COPY=1`   | `cc-defer-output-copy`  | defer all generation-output D2H copies to the output thread; GPU snapshots protect reused graph buffers |
 | `VLLM_CC_STAGED_H2D=1`          | `cc-staged-h2d`         | route H2D through double-buffered staging on a prep stream |
 | `VLLM_CC_CACHE_IDX_MAPPING=1`   | `cc-cache-idx-mapping`  | reuse the request-index mapping tensor when unchanged |
 | `VLLM_CC_CACHE_SAMPLING_METADATA=1` | `cc-sampling-metadata-cache` | cache the five `SamplingStates` arrays instead of re-uploading them every step |
@@ -137,6 +137,13 @@ runtime behavior is a no-op, so the base vLLM path is untouched. The two
 `— (auto)` patches need no env var: they key off CC detection (57404) or run
 unconditionally with no behavior change when the underlying condition is absent
 (cc-h2d-pinned-check).
+
+The deferred output path now covers the optional generation outputs above.
+It clones their GPU tensors before the next step can reuse graph buffers, so
+requests for large prompt logprobs or sampling masks may pay extra GPU copy
+cost. The added cases have a source-level regression check in
+`patches/tests/test_deferred_output_copy.py`; benchmark them on CC hardware
+before relying on a throughput gain.
 
 ### Mutually exclusive patches (`# conflicts:`)
 

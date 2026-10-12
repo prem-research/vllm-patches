@@ -5,54 +5,85 @@
 # guard-must-contain: "self._has_fault: torch.Tensor | None = None"
 #
 # CC deferred output-copy. Under GPU Confidential Computing the existing
-# output-copy path can stall, so the sampled-token / count / NaN snapshots
-# are taken once on the main stream and the blocking D2H is deferred to the
-# output consumer thread. Gated by VLLM_CC_DEFER_OUTPUT_COPY=1; unusual
-# output features (logprobs, sampling-mask, routed experts, prompt logprobs,
-# EP fault) force the established path.
+# output-copy path can stall, so GPU output tensors are snapshotted on the
+# main stream and their blocking D2H is deferred to the output consumer
+# thread. Gated by VLLM_CC_DEFER_OUTPUT_COPY=1. This covers sampled tokens,
+# counts, NaNs, logprobs, masks, routed experts, and prompt logprobs.
+# EP fault detection runs on the producer stream before the handoff.
 #
 # Uses a function-local `import os` to avoid colliding with other patches that
 # add a module-level import to this same file (e.g. cc-bounced-output-copy).
 #
 --- a/vllm/v1/worker/gpu/async_utils.py
 +++ b/vllm/v1/worker/gpu/async_utils.py
-@@ -133,6 +133,35 @@ class AsyncOutput(AsyncModelRunnerOutput):
+@@ -133,6 +133,66 @@
          # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
          self.copy_event = torch.cuda.Event(blocking=True)
          self._has_fault: torch.Tensor | None = None
-+        # Experimental CC path: preserve graph-buffer values before later steps
-+        # reuse them, then let the existing output consumer issue blocking D2H.
-+        # Keep uncommon output features on the established path for this trial.
++        # Snapshot GPU outputs before a later step can reuse graph buffers.
++        # The output thread issues the CC-blocking D2H after this event.
 +        import os as _cc_os
 +
-+        self._cc_deferred = (
-+            _cc_os.environ.get("VLLM_CC_DEFER_OUTPUT_COPY") == "1"
-+            and sampler_output.logprobs_tensors is None
-+            and sampler_output.sampling_mask_tensors is None
-+            and routed_experts is None
-+            and not model_runner_output.prompt_logprobs_dict
-+            and not check_ep_fault
-+        )
++        self._cc_deferred = _cc_os.environ.get("VLLM_CC_DEFER_OUTPUT_COPY") == "1"
 +        if self._cc_deferred:
++            def snapshot(tensor):
++                if tensor is None or tensor.device.type == "cpu":
++                    return tensor
++                return tensor.clone()
++
++            def snapshot_logprobs(tensors):
++                if tensors is None:
++                    return None
++                return tensors._replace(
++                    logprob_token_ids=snapshot(tensors.logprob_token_ids),
++                    logprobs=snapshot(tensors.logprobs),
++                    selected_token_ranks=snapshot(tensors.selected_token_ranks),
++                    cu_num_generated_tokens=(
++                        list(tensors.cu_num_generated_tokens)
++                        if tensors.cu_num_generated_tokens is not None else None
++                    ),
++                    cu_num_generated_tokens_tensor=snapshot(
++                        tensors.cu_num_generated_tokens_tensor
++                    ),
++                )
++
 +            self._cc_copy_stream = copy_stream
 +            with torch.cuda.stream(main_stream):
-+                self._cc_tokens = sampler_output.sampled_token_ids.clone()
-+                self._cc_counts = num_sampled_tokens.clone()
-+                self._cc_nans = (
-+                    sampler_output.num_nans.clone()
-+                    if sampler_output.num_nans is not None else None
++                self._cc_tokens = snapshot(sampler_output.sampled_token_ids)
++                self._cc_counts = snapshot(num_sampled_tokens)
++                self._cc_nans = snapshot(sampler_output.num_nans)
++                self._cc_logprobs = snapshot_logprobs(
++                    sampler_output.logprobs_tensors
++                )
++                masks = sampler_output.sampling_mask_tensors
++                self._cc_sampling_masks = (
++                    masks._replace(
++                        token_ids=snapshot(masks.token_ids),
++                        packed_mask=snapshot(masks.packed_mask),
++                        counts=snapshot(masks.counts),
++                    ) if masks is not None else None
++                )
++                self._cc_routed_experts = (
++                    routed_experts._replace(
++                        routing_data=snapshot(routed_experts.routing_data),
++                        slot_mapping=snapshot(routed_experts.slot_mapping),
++                    ) if routed_experts is not None else None
++                )
++                self._cc_prompt_logprobs = {
++                    k: snapshot_logprobs(v)
++                    for k, v in model_runner_output.prompt_logprobs_dict.items()
++                }
++                self._cc_has_fault = (
++                    get_ep_all2all_manager().query_fault()
++                    if check_ep_fault else None
 +                )
 +                self._cc_source_ready = torch.cuda.Event(blocking=True)
 +                self._cc_source_ready.record(main_stream)
-+            self.logprobs_tensors = None
-+            self.sampling_mask_tensors = None
-+            self.routed_experts_cpu = None
-+            self.prompt_logprobs_dict = {}
 +            return
  
          with stream(copy_stream, main_stream):
              copy_stream.wait_stream(main_stream)
-@@ -165,6 +194,21 @@ class AsyncOutput(AsyncModelRunnerOutput):
+@@ -165,6 +225,41 @@
              self.copy_event.record(copy_stream)
  
      def get_output(self) -> ModelRunnerOutput:
@@ -68,6 +99,26 @@
 +                    self.num_nans = (
 +                        async_copy_to_np(self._cc_nans)
 +                        if self._cc_nans is not None else None
++                    )
++                    self.logprobs_tensors = (
++                        self._cc_logprobs.to_cpu_nonblocking()
++                        if self._cc_logprobs is not None else None
++                    )
++                    self.sampling_mask_tensors = (
++                        self._cc_sampling_masks.to_cpu_nonblocking()
++                        if self._cc_sampling_masks is not None else None
++                    )
++                    self.routed_experts_cpu = (
++                        self._cc_routed_experts.to_cpu_nonblocking()
++                        if self._cc_routed_experts is not None else None
++                    )
++                    self.prompt_logprobs_dict = {
++                        k: v.to_cpu_nonblocking() if v is not None else None
++                        for k, v in self._cc_prompt_logprobs.items()
++                    }
++                    self._has_fault = (
++                        self._cc_has_fault.to("cpu", non_blocking=True)
++                        if self._cc_has_fault is not None else None
 +                    )
 +                    self.copy_event.record(self._cc_copy_stream)
 +            self._cc_deferred = False
