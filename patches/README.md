@@ -25,7 +25,8 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 │   │   ├── cc-dynamic-metadata-h2d.patch
 │   │   ├── cc-h2d-pinned-check.patch
 │   │   ├── cc-staged-h2d.patch
-│   │   └── cc-trtllm-ar8-workspace.patch
+│   │   ├── cc-trtllm-ar8-workspace.patch
+│   │   └── v2-spec-reject-invalid-drafts-v030.patch
 │   ├── moe-configs/                # tuned fused-MoE kernel configs copied into the image
 │   ├── Dockerfile                  # official image + this set -> ghcr image
 │   └── README.md
@@ -35,7 +36,7 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 
 ## Current patch set
 
-11 patches: 9 `required` (a failure fails the build), 2 `advisory`
+12 patches: 10 `required` (a failure fails the build), 2 `advisory`
 (best-effort; a failure is reported but not fatal).
 
 | patch                          | sev      | vllm range         | target file                                   | env gate                          | what it does |
@@ -51,6 +52,7 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 | `cc-h2d-pinned-check`          | advisory | `>=0.30.0 <0.31.0` | `utils/torch_utils.py`                        | — (auto)                          | make `async_tensor_h2d` honest/non-wasteful under CC: drop the `pin_memory=True` staging buffer when the pin silently failed (removing a wasted CPU→CPU copy), and set `non_blocking` from the source's actual `is_pinned()` so a pageable H2D does a correct blocking copy instead of a mislabeled async one (perf-only) |
 | `dynamic-mamba-capture-widths` | required | `>=0.30.0 <0.31.0` | `v1/attention/backends/mamba_attn.py`         | — (auto)                          | permit widths from the configured dynamic schedule during Mamba full-graph capture |
 | `dynamic-dflash-zero-query-skip` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/spec_decode/dflash/speculator.py` | — (auto)                        | for DP1 zero-depth batches, preserve context K/V insertion and skip query-model drafting (see qualification limits below) |
+| `v2-spec-reject-invalid-drafts-v030` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py` | — (auto) | pass grammar-invalid `-1` draft markers to V2 rejection sampling while clamping model input IDs |
 
 ### Sampling metadata cache
 

@@ -1,0 +1,96 @@
+# patch: v2-spec-reject-invalid-drafts-v030
+# severity: required
+# vllm: ">=0.30.0 <0.31.0"
+# target: vllm/v1/worker/gpu/model_runner.py
+# guard-must-contain: "draft_tokens = scheduler_output.scheduled_spec_decode_tokens"
+# Port of the V2 grammar-invalid draft rejection patch. vLLM 0.30
+# already handles rejected drafts during bitmask construction, so the older
+# structured_output hunk is omitted. GPU serving validation remains pending.
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1292,6 +1292,7 @@
+         # Get the number of draft tokens for each request.
+         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+         num_draft_tokens_per_req = None
++        has_invalid_drafts = False
+         if not draft_tokens:
+             # No draft token scheduled (common case).
+             total_num_draft_tokens = 0
+@@ -1311,6 +1312,28 @@
+                 dtype=np.int32,
+                 count=num_reqs,
+             )
++            invalid_spec = scheduler_output.num_invalid_spec_tokens
++            if invalid_spec and any(invalid_spec.values()):
++                rows: list[int] = []
++                cols: list[int] = []
++                vals: list[int] = []
++                for req_id, num_invalid in invalid_spec.items():
++                    if not num_invalid:
++                        continue
++                    state_idx = self.req_states.req_id_to_index.get(req_id)
++                    spec_tokens = draft_tokens.get(req_id)
++                    if state_idx is None or not spec_tokens:
++                        continue
++                    for j, tok in enumerate(spec_tokens):
++                        rows.append(state_idx)
++                        cols.append(j)
++                        vals.append(tok)
++                if rows:
++                    has_invalid_drafts = True
++                    self.req_states.draft_tokens[
++                        torch.tensor(rows, dtype=torch.long, device=self.device),
++                        torch.tensor(cols, dtype=torch.long, device=self.device),
++                    ] = torch.tensor(vals, dtype=torch.int64, device=self.device)
+             num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+             total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
+             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
+@@ -1399,6 +1422,14 @@
+             self.model_state.num_new_sampled_tokens_per_step,
+         )
+
++        # Keep grammar-invalid -1 sentinels for verification, but do not pass
++        # negative token IDs to the model's embedding lookup. Advanced indexing
++        # returns a separate tensor, so the clamp cannot alter the saved IDs.
++        draft_sampled_raw = None
++        if has_invalid_drafts:
++            draft_sampled_raw = self.input_buffers.input_ids[logits_indices]
++            self.input_buffers.input_ids[:num_tokens_after_padding].clamp_(min=0)
++
+         fast_prefill = None
+         if self.fast_prefill is not None:
+             fast_prefill = self.fast_prefill.prepare(
+@@ -1461,6 +1492,7 @@
+                 if adaptive_verification is not None
+                 else None
+             ),
++            draft_sampled_raw=draft_sampled_raw,
+         )
+         input_batch = pcp.maybe_partition_pcp_batch(
+             self.pcp_manager,
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -111,6 +111,10 @@
+     # stays valid for every replay the graph serves.
+     max_query_len: int | None = None
+
++    # Original input token IDs for logits rows, including grammar-invalid -1.
++    # None when the scheduler reported no invalid speculative drafts.
++    draft_sampled_raw: torch.Tensor | None = None
++
+     # Arms the KV-sharing fast prefill path for this step. Absent for dummy
+     # (cudagraph capture) batches, which run the KV-sharing layers in full.
+     fast_prefill: "FastPrefillBatchMetadata | None" = None
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -294,7 +294,9 @@
+         # that num_nans is computed before applying penalties and temperature.
+         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+
+-        draft_sampled = input_batch.input_ids[input_batch.logits_indices]
++        draft_sampled = input_batch.draft_sampled_raw
++        if draft_sampled is None:
++            draft_sampled = input_batch.input_ids[input_batch.logits_indices]
+         pos = input_batch.positions[input_batch.logits_indices]
+
+         max_num_logprobs = self.sampler.sampling_states.max_num_logprobs(
