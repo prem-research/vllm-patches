@@ -45,3 +45,13 @@ Which base versions are built is the `VLLM_BASES` list in the workflow.
 - **`# patch:` / `# vllm:` / `# guard-must-contain:`** — per-patch metadata
   comments (see `patches/README.md`).
 - **`/opt/patch-report.json`** — the JSON apply report baked into the image.
+
+## DeepSeek V4.1 correctness fixes
+
+Separate bundle for `nvidia/DeepSeek-V4.1-Flash-NVFP4`
+([details](patches/dsv41-correctness/README.md)):
+
+| patch | upstream | fixes |
+|---|---|---|
+| `59655-dspark-mxfp4-loader` | [#59655](https://github.com/vllm-project/vllm/pull/59655) (merged, not in v0.31.0) | DSpark draft experts loaded as NVFP4 instead of MXFP4 → zero acceptance |
+| `60945-adaptive-residual-bounds` | [#60945](https://github.com/vllm-project/vllm/pull/60945) | out-of-bounds read in the residual-mass kernel |
