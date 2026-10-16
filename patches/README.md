@@ -19,6 +19,8 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 │   ├── dynamic_sd.py               # WS2 helper: per-batch-size draft-depth schedules
 │   ├── patches/
 │   │   ├── 57404-uva-coherence-fallback.patch
+│   │   ├── 59655-dspark-mxfp4-loader.patch
+│   │   ├── 60945-adaptive-residual-bounds.patch
 │   │   ├── cc-bounced-output-copy.patch
 │   │   ├── cc-cache-idx-mapping.patch
 │   │   ├── cc-defer-output-copy.patch
@@ -42,6 +44,8 @@ pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
 | patch                          | sev      | vllm range         | target file                                   | env gate                          | what it does |
 |--------------------------------|----------|--------------------|-----------------------------------------------|-----------------------------------|--------------|
 | `57404-uva-coherence-fallback` | required | `>=0.30.0 <0.31.0` | `utils/platform_utils.py`                     | — (auto)                          | backport of vLLM #57404: probe pinned-memory UVA coherence, fall back to explicit copies under CC |
+| `59655-dspark-mxfp4-loader`    | required | `>=0.30.0 <0.31.0` | `models/deepseek_v41/quant_config.py`         | — (auto)                          | backport of vLLM #59655: load DeepSeek V4.1 DSpark draft experts as MXFP4 instead of NVFP4 (fixes zero draft acceptance) |
+| `60945-adaptive-residual-bounds` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/spec_decode/rejection_sampler_utils.py` | — (auto)               | backport of vLLM #60945: bounds-check the residual-mass kernel when adaptive verification ends early |
 | `cc-defer-output-copy`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_DEFER_OUTPUT_COPY=1`     | snapshot all GPU output fields on the main stream, including logprobs, prompt logprobs, sampling masks, routed experts, and the EP fault flag; defer blocking D2H to the output thread |
 | `cc-staged-h2d`                | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/buffer_utils.py`               | `VLLM_CC_STAGED_H2D=1`            | route H2D through a double-buffered staging tensor on a prep stream to avoid racing the reader under CC |
 | `cc-cache-idx-mapping`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_CACHE_IDX_MAPPING=1`     | reuse the request-index mapping device tensor when unchanged, skipping a per-step H2D |

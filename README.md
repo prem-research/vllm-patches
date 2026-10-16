@@ -48,8 +48,8 @@ Which base versions are built is the `VLLM_BASES` list in the workflow.
 
 ## DeepSeek V4.1 correctness fixes
 
-Separate bundle for `nvidia/DeepSeek-V4.1-Flash-NVFP4`
-([details](patches/dsv41-correctness/README.md)):
+Fixes for `nvidia/DeepSeek-V4.1-Flash-NVFP4`, shipped in the main image
+(`patches/patches/`, see [`patches/README.md`](patches/README.md)):
 
 | patch | upstream | fixes |
 |---|---|---|
