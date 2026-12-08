@@ -1,0 +1,90 @@
+# patch: cc-defer-sampled-tokens-v028
+# severity: required
+# vllm: "==0.28.0"
+# target: vllm/v1/worker/gpu_model_runner.py
+# guard-must-contain: "class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):"
+#
+# Enable with VLLM_CC_DEFER_OUTPUT_COPY=1 on the V1 target-only runner.
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -4,6 +4,7 @@
+ import functools
+ import gc
+ import itertools
++import os
+ import threading
+ import time
+ from collections import defaultdict
+@@ -288,6 +289,9 @@
+ 
+ 
+ # Wrapper for ModelRunnerOutput to support overlapped execution.
++_CC_DEFER_OUTPUT_COPY = os.getenv("VLLM_CC_DEFER_OUTPUT_COPY") == "1"
++
++
+ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
+     def __init__(
+         self,
+@@ -300,6 +304,7 @@
+         routed_experts: RoutedExpertsTensors | None = None,
+         check_ep_fault: bool = False,
+         num_nans: torch.Tensor | None = None,
++        defer_copy: bool = False,
+     ):
+         self._model_runner_output = model_runner_output
+         self._invalid_req_indices = invalid_req_indices
+@@ -317,6 +322,25 @@
+         self._num_nans = num_nans
+         self._has_fault: torch.Tensor | None = None
+ 
++        self._producer_ready = None
++        if (
++            defer_copy
++            and logprobs_tensors is None
++            and routed_experts is None
++            and num_nans is None
++            and not check_ep_fault
++        ):
++            # The next decode step can reuse the sampler output before get_output().
++            self._sampled_token_ids = sampled_token_ids.clone()
++            self._producer_ready = torch.cuda.Event(blocking=True)
++            self._producer_ready.record()
++            self._copy_stream = async_output_copy_stream
++            self.sampled_token_ids_cpu = None
++            self._logprobs_tensors_cpu = None
++            self._routed_experts_cpu = None
++            self._num_nans_cpu = None
++            return
++
+         # Initiate the copy on a separate stream, but do not synchronize it.
+         default_stream = torch.cuda.current_stream()
+         with torch.cuda.stream(async_output_copy_stream):
+@@ -349,6 +373,16 @@
+ 
+         This function blocks until the copy is finished.
+         """
++        if self._producer_ready is not None:
++            with (
++                torch.cuda.device(self._sampled_token_ids.device),
++                torch.cuda.stream(self._copy_stream),
++            ):
++                self._copy_stream.wait_event(self._producer_ready)
++                self.sampled_token_ids_cpu = self._sampled_token_ids.to(
++                    "cpu", non_blocking=True
++                )
++                self.async_copy_ready_event.record()
+         max_gen_len = self.sampled_token_ids_cpu.shape[-1]
+         self.async_copy_ready_event.synchronize()
+ 
+@@ -4935,6 +4969,11 @@
+                 routed_experts=routed_experts_snapshot,
+                 check_ep_fault=self.check_ep_fault,
+                 num_nans=num_nans_device,
++                defer_copy=(
++                    _CC_DEFER_OUTPUT_COPY
++                    and self.speculative_config is None
++                    and not self.input_batch.sampling_metadata.output_token_ids
++                ),
+             )
+         with record_function_or_nullcontext(
+             "gpu_model_runner: set_async_sampled_token_ids"
