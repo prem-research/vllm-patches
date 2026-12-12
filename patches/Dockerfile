@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Pre-patched vLLM image for GPU confidential computing (see .github/workflows/build-image.yml):
 #   VLLM_BASE=vllm/vllm-openai:v0.30.0 docker buildx build -f patches/Dockerfile \
-#     -t ghcr.io/prem-research/vllm:v0.30.0-cc-<short> --push .
+#     -t ghcr.io/prem-research/vllm-patches:0.30.0-cc-<short> --push .
 # For nightly/commit bases set --build-arg PATCH_NIGHTLY_AS=0.31.0 (release line it stands for);
 # without it, range-gated patches are skipped and a required one fails the build.
 

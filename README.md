@@ -5,8 +5,8 @@ Declarative, version-aware patches for the official `vllm/vllm-openai` images, o
 The output is a pre-patched Docker image pushed to the GitHub Container Registry:
 
 ```
-ghcr.io/prem-research/vllm:<vllm-version>-cc-<digest>
-ghcr.io/prem-research/vllm:<vllm-version>-cc-latest
+ghcr.io/prem-research/vllm-patches:<vllm-version>-cc-<digest>
+ghcr.io/prem-research/vllm-patches:<vllm-version>-cc-latest
 ```
 
 The engine, patches, tests, and build workflow all live in this repo.

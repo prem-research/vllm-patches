@@ -140,10 +140,10 @@ as one namespace:
 | `VLLM_CC_BOUNCED_OUTPUT_COPY=1` | `cc-bounced-output-copy` | allocate independent output buffers for the final D2H; shared reuse removed for correctness |
 
 Environment gates are opt-in: with the var unset the patch still applies but its
-runtime behavior is a no-op, so the base vLLM path is untouched. The two
-`— (auto)` patches need no env var: they key off CC detection (57404) or run
-unconditionally with no behavior change when the underlying condition is absent
-(cc-h2d-pinned-check).
+runtime behavior is a no-op, so the base vLLM path is untouched. Patches marked
+`— (auto)` in the patch set table need no env var: they key off CC detection
+(57404), are upstream bug-fix backports, or run unconditionally with no behavior
+change when the underlying condition is absent (cc-h2d-pinned-check).
 
 The deferred output path now covers the optional generation outputs above.
 It clones their GPU tensors before the next step can reuse graph buffers, so
@@ -278,12 +278,12 @@ is missing. `.github/workflows/build-image.yml` builds and pushes to ghcr.io on
 every change under `patches/` and on demand:
 
 ```
-ghcr.io/prem-research/vllm:<vllm-version>-cc-<digest>
-ghcr.io/prem-research/vllm:<vllm-version>-cc-latest
+ghcr.io/prem-research/vllm-patches:<vllm-version>-cc-<digest>
+ghcr.io/prem-research/vllm-patches:<vllm-version>-cc-latest
 ```
 
 i.e. the image for v0.30.0 is
-`ghcr.io/prem-research/vllm:0.30.0-cc-<digest>` plus the `-cc-latest` alias.
+`ghcr.io/prem-research/vllm-patches:0.30.0-cc-<digest>` plus the `-cc-latest` alias.
 
 ### Rebuild deduplication (content digest)
 
