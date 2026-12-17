@@ -315,7 +315,8 @@ def _build_preimage(root: Path, diff: str):
             i += 1
             continue
         if cur is not None:
-            if ln.startswith(" "):
+            # Match the runner: bare blank lines inside a hunk are context.
+            if ln.startswith(" ") or ln == "":
                 old_ln += 1
                 files[cur][old_ln] = ln[1:]
             elif ln.startswith("-"):

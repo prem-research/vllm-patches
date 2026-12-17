@@ -1,44 +1,13 @@
-# vLLM patch set
+# Maintaining the vLLM patches
 
-Declarative, version-aware patches for the official `vllm/vllm-openai`
-images. The patches are validated on real confidential-compute hardware and
-kept here in a form that survives vLLM moving on: every patch declares the
-versions it is intended for and proves, before it runs, that its target still
-looks like the tested source.
-
-The output is a Docker image: official `vllm/vllm-openai` + this patch set,
-pushed to the GitHub Container Registry by `.github/workflows/build-image.yml`.
-
-## Layout
-
-```
-.
-├── ruff.toml                       # lint config for the Python here
-├── patches/
-│   ├── apply.py                    # runner: drives GNU patch + git (pure-Python fallback)
-│   ├── dynamic_sd.py               # WS2 helper: per-batch-size draft-depth schedules
-│   ├── patches/
-│   │   ├── 57404-uva-coherence-fallback.patch
-│   │   ├── 59655-dspark-mxfp4-loader.patch
-│   │   ├── 60945-adaptive-residual-bounds.patch
-│   │   ├── cc-bounced-output-copy.patch
-│   │   ├── cc-cache-idx-mapping.patch
-│   │   ├── cc-defer-output-copy.patch
-│   │   ├── cc-dynamic-metadata-h2d.patch
-│   │   ├── cc-h2d-pinned-check.patch
-│   │   ├── cc-staged-h2d.patch
-│   │   ├── cc-trtllm-ar8-workspace.patch
-│   │   └── v2-spec-reject-invalid-drafts-v030.patch
-│   ├── moe-configs/                # tuned fused-MoE kernel configs copied into the image
-│   ├── Dockerfile                  # official image + this set -> ghcr image
-│   └── README.md
-└── .github/workflows/
-    └── build-image.yml             # build + push to ghcr.io
-```
+See the [quickstart](../README.md#quickstart) to pull an image and read its
+patch report. This guide covers the patch files in `patches/patches/`, the
+runner in `patches/apply.py` and the image build. Run commands from the
+repository root.
 
 ## Current patch set
 
-12 patches: 10 `required` (a failure fails the build), 2 `advisory`
+15 patches across versions: 13 `required` (a failure fails the build), 2 `advisory`
 (best-effort; a failure is reported but not fatal).
 
 | patch                          | sev      | vllm range         | target file                                   | env gate                          | what it does |
@@ -106,31 +75,25 @@ python3 -m unittest discover -s patches/tests -v
 
 These checks do not validate CUDA execution or prove a serving speedup.
 
-Actual CUDA value checks, same-count payload replacement, row clearing and
-two-group block growth/overwrite can be repeated inside the patched image:
+To check CUDA values, payload replacement and block growth on a confidential
+GPU, mount the test from your checkout. The image removes the test files at
+build time. Run this separately from throughput measurements.
 
 ```sh
-VLLM_CC_CACHE_SAMPLING_METADATA=1 VLLM_CC_CACHE_READONLY_METADATA=1 \
-  python3 patches/tests/check_sampling_cache_cuda.py
+docker run --rm --gpus all --entrypoint python3 \
+  -v "$PWD/patches/tests:/tests:ro" \
+  -e VLLM_CC_CACHE_SAMPLING_METADATA=1 \
+  -e VLLM_CC_CACHE_READONLY_METADATA=1 \
+  ghcr.io/prem-research/vllm-patches:0.30.0-cc-latest /tests/check_sampling_cache_cuda.py
 ```
-
-Run these separately from throughput measurement. The test explicitly retires
-GPU readers before reusing its test slots; it does not replace production's
-
-The experimental follow-up adds two required, version-guarded patches:
-
-- `dynamic-mamba-capture-widths`: permits widths from the configured dynamic schedule during Mamba full-graph capture.
-- `dynamic-dflash-zero-query-skip`: for DP1 zero-depth batches, preserves context K/V insertion and skips query-model drafting. Requires the qualification limits below.
 
 ### Env-var convention
 
-Every correctness gate in this patch set uses the `VLLM_CC_` prefix. Use it for
-any new custom variable a patch reads, so the full set of knobs is discoverable
-as one namespace:
+Custom runtime flags use the `VLLM_CC_` prefix.
 
 | env var                         | patch                   | meaning |
 |---------------------------------|-------------------------|---------|
-| `VLLM_CC_DEFER_OUTPUT_COPY=1`   | `cc-defer-output-copy`  | defer all generation-output D2H copies to the output thread; GPU snapshots protect reused graph buffers |
+| `VLLM_CC_DEFER_OUTPUT_COPY=1`   | `cc-defer-output-copy` or `cc-defer-sampled-tokens-v028` | defer generation outputs on 0.30 or eligible V1 sampled IDs on 0.28.0 |
 | `VLLM_CC_STAGED_H2D=1`          | `cc-staged-h2d`         | route H2D through double-buffered staging on a prep stream |
 | `VLLM_CC_CACHE_IDX_MAPPING=1`   | `cc-cache-idx-mapping`  | reuse the request-index mapping tensor when unchanged |
 | `VLLM_CC_CACHE_SAMPLING_METADATA=1` | `cc-sampling-metadata-cache` | cache the five `SamplingStates` arrays instead of re-uploading them every step |
@@ -148,35 +111,22 @@ change when the underlying condition is absent (cc-h2d-pinned-check).
 The deferred output path now covers the optional generation outputs above.
 It clones their GPU tensors before the next step can reuse graph buffers, so
 requests for large prompt logprobs or sampling masks may pay extra GPU copy
-cost. The added cases have a source-level regression check in
-`patches/tests/test_deferred_output_copy.py`; benchmark them on CC hardware
-before relying on a throughput gain.
+cost. Benchmark these requests separately on your hardware.
 
 ### Mutually exclusive patches (`# conflicts:`)
 
-- applies **required** patches before **advisory** ones.
-- **skips** a patch whose declared conflict has already been applied, with reason
-  `conflicts with applied/required patch: …` (exit code stays 0).
-
-So a single `python3 apply.py apply` on a clean tree applies the required
-patch and would cleanly skip any conflicting variant.
+The runner tries required patches first. It skips a patch if a declared
+conflict already applied or a conflicting required patch failed. A required
+failure still fails the build.
 
 ## Performance: dynamic speculative depth
 
-**Problem.** The more draft tokens per step, the more overhead each step
-carries — and at high concurrency that overhead is a net loss: DFlash depth
-7 is ~2.4x faster than no-spec at c1, but ~20% slower at c64.
+The best draft depth depends on concurrency. Use `patches/dynamic_sd.py`
+to generate a vLLM 0.30.0 `--speculative-config` schedule. See the
+[experimental DFlash limits](#experimental-adaptive-dflash) before using zero depth.
 
-**Identify.** The trace shows the per-step cost scales with the draft depth
-K (7 draft forwards + their per-step metadata builds), not with a CC copy;
-once the GPU is saturated, the draft steps are pure overhead.
+This example uses seven draft tokens through batch size 32 and zero above it.
 
-**Fix.** Drop the draft depth at high batch size — vLLM 0.30.0 supports it
-natively with `num_speculative_tokens_per_batch_size`. The helper
-**`patches/dynamic_sd.py`** generates and validates the
-`--speculative-config` schedule:
-
-  Example (full depth 7 up to batch 32, then off):
   ```
   python3 -c "
   import sys; sys.path.insert(0,'patches'); import dynamic_sd as d
@@ -189,15 +139,16 @@ natively with `num_speculative_tokens_per_batch_size`. The helper
 
 ## Tests
 
-All dependency-free; run standalone or under pytest:
+Install pytest and run the full CPU suite, or use the standalone engine test
+with Python alone.
 
-```
-python3 patches/tests/test_apply.py        # engine: versioning, applier, guards, digest, re-apply every shipped patch
+```sh
+python3 -m pytest -q patches/tests
+python3 patches/tests/test_apply.py
 ```
 
-`test_apply.py` is the load-bearing one: it re-applies **every** shipped
-`*.patch` against a tree rebuilt from the patch's own pre-image, then reverses
-it — so engine↔diff drift fails the test instead of the image build.
+The engine test reconstructs source context from each diff, then applies and
+reverses it. Also test against the actual target version before shipping.
 
 ## How a patch file is written
 
@@ -213,21 +164,17 @@ A patch file is a normal unified diff with metadata in comment lines above it:
 ```
 
 - `vllm` is a list of semver-ish clauses (`>=`, `<=`, `>`, `<`, `==`,
-  plus `x` wildcards). A patch outside the range is skipped; for `required`
-  severity that still fails the run, so an outdated patch set never silently
-  ships.
+  plus `x` wildcards). An out-of-range patch is skipped regardless of severity.
+  An in-range required patch that fails stops the build.
 - `creates` lists files the patch **creates** (a `--- /dev/null` section). The
   runner records them even though `guard-must-contain` only checks the single
   existing `target`. After applying, each created `.py` file is **import
   smoke-tested** with the patched tree on `sys.path` (not just `py_compile`),
   so a new module whose `import` statement is broken fails the build instead
   of failing at runtime.
-- `guard-must-contain` must be present in the target before the patch
-  applies. If upstream changed or already merged the fix, the patch is
-  skipped with a reason instead of fuzz-misapplying. (For `required` patches
-  a failed guard fails the run; use `advisory` for best-effort fixes.)
-- The diff body itself is the applicability proof: `patch` only applies when
-  the context matches byte for byte.
+- The runner checks whether the diff is already applied, then tries a dry run.
+  If that fails, `guard-must-contain` helps diagnose a changed target. A missing
+  guard fails a required patch and skips an advisory one.
 
 ## The runner (what it delegates to)
 
@@ -243,7 +190,7 @@ fallback):
 | application                       | `patch -p1 --batch --force` / `py_apply_diff` |
 | syntax check of patched Python    | `python3 -m py_compile`                   |
 | import check of created modules   | `import` the module with the patched tree on `sys.path` |
-| version detection                 | `vllm/__init__.py` `__version__`          |
+| version detection                 | `__version__` in the vLLM package          |
 
 Behaviors worth knowing:
 
@@ -251,7 +198,7 @@ Behaviors worth knowing:
   so it is safe as a container startup check.
 - **Self-contained build.** No `git` or `patch` binary is required at image
   build time; the pure-Python engine handles apply/reverse/dry-run.
-- **Detects the installed version** from `vllm/__init__.py` under `--root`
+- **Detects the installed version** from `_version.py`, `version.py` or `__init__.py` in the vLLM package under `--root`
   (override with `PATCH_VLLM_VERSION`).
 - **JSON report** via `report` (stdout) and baked into the image at
   `/opt/patch-report.json`.
@@ -287,19 +234,21 @@ i.e. the image for v0.30.0 is
 
 ### Rebuild deduplication (content digest)
 
-The tag is **not** the git sha — it is a *content digest* of exactly what
-determines the built image for that version: the in-range patch bodies (by
-sha256), their ranges/guards, the Dockerfile, the tuned MoE configs, and the
-base + nightly hint.
-Compute it with:
+The tag includes a hash of the selected patch bodies, gating fields,
+Dockerfile, tuned MoE configs, base reference and effective version. Even
+Dockerfile comments change this hash. The hash excludes the runner and
+does not resolve a mutable base tag to an immutable image digest. To pin a
+published image, use its registry digest from `docker pull`.
+
+Compute the patch hash with the same base reference as the workflow.
 
 ```
 python3 patches/apply.py digest --version 0.30.0 --base vllm/vllm-openai:v0.30.0
 # -> 64-hex digest
-python3 patches/apply.py digest --version 0.30.0 --json
+python3 patches/apply.py digest --version 0.30.0 --base vllm/vllm-openai:v0.30.0 --json
 ```
 
-Properties (all unit-checked):
+The patch hash has these properties.
 
 - **Deterministic** — same inputs, same digest, every run.
 - **Content-sensitive** — editing an in-range patch's diff body (or the
@@ -323,47 +272,29 @@ env:
   VLLM_BASES: vllm/vllm-openai:v0.30.0
 ```
 
-Add a line and the next push builds that version too. A `resolve` job turns the
+For multiple bases, use a YAML block scalar (`VLLM_BASES: |`) with one image per line. A `resolve` job turns the
 list into a build matrix (one job per base image, `fail-fast: false` so one
 broken version does not stop the rest); a manual run can override it with a
 single `vllm_base` input. The version in the tag is derived from the base tag.
 
-**How the right patches get applied per version:** nothing in the pipeline
-special-cases a version. The runner inside the image reads the real
-`__version__` and applies only patches whose `vllm:` range matches, then checks
-each guard. So a patch declared `>=0.31.0` is a clean skip in the 0.30.0 image,
-and a patch already merged upstream is skipped by its guard. That is also why
-adding a new version to `VLLM_BASES` is safe without editing any patch: a
-version you have not patched for simply builds the vanilla image (or fails
-loudly if a `required` patch's guard no longer holds).
+### Custom builds and nightlies
 
-**Commits and nightlies.** `vllm/vllm-openai` publishes three kinds of tag:
-releases (`v0.30.0`, optionally with `-x86_64`/`-cu130`/`-ubuntu2404`
-suffixes), nightlies (`nightly`, `nightly-<40-hex-sha>`, `cu130-nightly`,
-`cu130-nightly-<sha>`), and model flavors (`glm52-cu130`, `qwen3_5`, …). A
-release reports a semver `__version__`; a **nightly reports a commit SHA**,
-which has no semver meaning, so it matches no numeric `vllm:` range on its own.
-To patch a nightly, tell the pipeline which release line it stands in for
-(usually the *next* release, since a nightly is "toward" it):
+For the published 0.28.0 variant, build locally with the matching base.
 
-```yaml
-# build-image.yml, matrix entry for a nightly base:
-#   base: vllm/vllm-openai:nightly-<sha>
-#   nightly_as: 0.31.0        <- makes it behave like 0.31.0 for range checks
+```sh
+docker build -f patches/Dockerfile \
+  --build-arg VLLM_BASE=vllm/vllm-openai:v0.28.0-cu129-ubuntu2404 \
+  -t vllm-patches:0.28.0 .
 ```
 
-That is the `PATCH_NIGHTLY_AS` build arg (the `nightly_as` input on a manual
-run). The guard and the diff's own context still prove per-SHA applicability:
-a nightly that has not actually reached the change is skipped, never
-mispatched, and a `required` patch whose line is absent fails the build. So
-"how it works for a nightly" = pick the release line it approximates with
-`nightly_as`, and the guard does the rest. A commit-based build is the same:
-pass its SHA as the base and the intended line as `nightly_as`.
+For a nightly or commit without a numeric version, pass
+`--build-arg PATCH_NIGHTLY_AS=0.30.0` only if it corresponds to that release
+line. The workflow exposes the same setting as `nightly_as`. Without a hint,
+numeric ranges skip nonnumeric versions. Check the report even after a
+successful build, since every patch can be out of range.
 
-Consumers point their deployment at the pre-patched image and can run the
-runner at container start as an idempotent check;
-`apply.py apply ... -- vllm serve ...` also re-applies any missing patch before
-exec'ing, which lets a deployment run on the unmodified official image.
+To run the engine at container startup, mount the source checkout and invoke
+`apply.py apply ... -- vllm serve ...`. The published image removes the engine.
 
 ## Adding a new patch
 
@@ -378,8 +309,8 @@ exec'ing, which lets a deployment run on the unmodified official image.
    ```
    against a pristine copy of the target version, then again after `apply` to
    confirm the idempotent path.
-4. Commit. The next build-image run ships it; the content digest changes and
-   the workflow mints a new `-cc-<digest>` tag.
+4. Open a pull request. After merge, the workflow builds configured bases
+   whose patch digest has changed.
 
 
 ## Experimental adaptive DFlash

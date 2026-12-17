@@ -1,0 +1,29 @@
+name: Performance regression
+description: Report lower throughput or higher latency with a patch.
+title: "[Performance] "
+body:
+  - type: markdown
+    attributes:
+      value: Share aggregate measurements and synthetic examples only. Remove secrets and private data.
+  - type: textarea
+    id: setup
+    attributes:
+      label: What changed between runs?
+      description: Include both image tags, patch flags, model, GPU count and type, and confidential computing mode.
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: How did you measure it?
+      description: Include concurrency, prompt and output lengths, draft depth, warmup and repeats where known.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Before and after
+      description: Include units. Distinguish total output tokens per second from per-request throughput.
+      placeholder: At 32 concurrent requests, p95 time to first token increased from 420 ms to 610 ms.
+    validations:
+      required: true

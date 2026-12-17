@@ -1,0 +1,21 @@
+name: Patch request
+description: Suggest an optimisation, upstream backport or support for a new vLLM version.
+title: "[Patch] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem should this solve?
+      description: Describe the affected workload and the behaviour you want. Omit private data.
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target vLLM version or image
+      placeholder: vLLM 0.30.0, V2 GPU runner
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How would we verify the change?
+      description: Share a test case, benchmark goal or public upstream PR if available.

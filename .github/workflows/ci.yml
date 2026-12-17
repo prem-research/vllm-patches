@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Patch checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      bases: ${{ steps.bases.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run CPU tests
+        run: |
+          python -m pip install pytest==8.4.2
+          python -m pytest -q patches/tests
+
+      - name: Read bases
+        id: bases
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib
+          out = []
+          for line in pathlib.Path("vllm-bases").read_text().splitlines():
+              line = line.split("#", 1)[0].strip()
+              if not line:
+                  continue
+              ref, ver, commit = line.split()[:3]
+              out.append({"version": ver, "commit": commit})
+          print("matrix=" + json.dumps(out))
+          PY
+
+  upstream:
+    name: Check vLLM ${{ matrix.version }} patches
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.check.outputs.bases) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch vLLM ${{ matrix.version }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ matrix.commit }}
+          path: upstream/${{ matrix.version }}
+          sparse-checkout: vllm
+          persist-credentials: false
+
+      - name: Check vLLM ${{ matrix.version }} patches
+        run: python patches/tests/check_upstream.py ${{ matrix.version }} upstream/${{ matrix.version }}

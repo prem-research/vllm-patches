@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a build failure, crash or incorrect output.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic input. Remove credentials, private prompts and internal URLs from commands and logs.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the image tag or commit, vLLM version, model, GPU, confidential computing mode and VLLM_CC flags you know.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Share a minimal command or example and the steps that trigger the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behaviour
+      description: Include the error or an example of incorrect output. Does it happen with the patch disabled?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Relevant patch report entries
+      description: Copy only the relevant IDs, statuses and reasons from /opt/patch-report.json.
+      render: text
