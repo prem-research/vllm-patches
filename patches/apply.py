@@ -839,8 +839,6 @@ def main(argv=None):
             elif p.get("error"):
                 line += f"  ({p['error']})"
             print(line, file=sys.stderr)
-        path = Path("/tmp/patch-report.json")
-        path.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
     for p in report["patches"]:
