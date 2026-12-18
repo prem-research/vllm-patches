@@ -138,12 +138,23 @@ Single-stream throughput fell from 181 to 169 tokens/s (**−6.8%**).
 
 ## Build from source
 
-From the repository root, build the default vLLM 0.30.0 image and inspect it.
+`vllm-bases` lists the images CI builds: the base reference pinned by digest,
+the vLLM version it stands for, and the upstream commit the patch checks use.
+
+```
+vllm/vllm-openai:v0.30.0@sha256:8a69ffad… 0.30.0 ced6857a…
+```
+
+Build the 0.30.0 image from that pinned base, then inspect it.
 
 ```sh
-docker build -f patches/Dockerfile -t vllm-patches:local .
+BASE=$(awk '$2 == "0.30.0" { print $1 }' vllm-bases)
+docker build -f patches/Dockerfile --build-arg VLLM_BASE="$BASE" -t vllm-patches:local .
 docker run --rm --entrypoint cat vllm-patches:local /opt/patch-report.json
 ```
+
+Without `--build-arg` the Dockerfile falls back to the unpinned `vllm/vllm-openai:v0.30.0`
+tag, which may not be the base CI built.
 
 See [custom builds](patches/README.md#custom-builds-and-nightlies) for other
 base images.

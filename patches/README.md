@@ -240,12 +240,14 @@ Dockerfile comments change this hash. The hash excludes the runner and
 does not resolve a mutable base tag to an immutable image digest. To pin a
 published image, use its registry digest from `docker pull`.
 
-Compute the patch hash with the same base reference as the workflow.
+Compute the patch hash with the same base reference as the workflow: the pinned
+ref from `vllm-bases`, digest included.
 
 ```
-python3 patches/apply.py digest --version 0.30.0 --base vllm/vllm-openai:v0.30.0
+BASE=$(awk '$2 == "0.30.0" { print $1 }' vllm-bases)
+python3 patches/apply.py digest --version 0.30.0 --base "$BASE"
 # -> 64-hex digest
-python3 patches/apply.py digest --version 0.30.0 --base vllm/vllm-openai:v0.30.0 --json
+python3 patches/apply.py digest --version 0.30.0 --base "$BASE" --json
 ```
 
 The patch hash has these properties.
@@ -255,8 +257,10 @@ The patch hash has these properties.
   Dockerfile) changes the digest.
 - **Per-version** — a patch that is out of range for a version is omitted, so
   editing it does *not* change that version's digest.
-- **Header comments don't count** — only the applied diff body + the gating
-  fields (severity/vllm/target/guard) are hashed, not provenance comments.
+- **Comments don't count** — only the applied diff body + the gating fields
+  (severity/vllm/target/guard) are hashed, not provenance comments. The
+  Dockerfile is hashed as instructions only: comment and layout edits do not
+  move the digest, an instruction change does.
 
 The build workflow computes the digest in the `resolve` job, tags the image
 `-cc-<digest>`, and **skips the build entirely if that tag already exists**
@@ -265,26 +269,28 @@ set for a given version reuses the existing image instead of rebuilding and
 re-pushing identical bytes. Changing any in-range patch (or the Dockerfile)
 mints a new digest and triggers a real rebuild.
 
-**Which versions get built** is a one-line list in the workflow:
+**Which versions get built** is listed in `vllm-bases` at the repository root,
+one base per line: the image pinned by digest, the vLLM version it stands for,
+and the upstream commit the patch checks use.
 
 ```
-env:
-  VLLM_BASES: vllm/vllm-openai:v0.30.0
+vllm/vllm-openai:v0.30.0@sha256:8a69ffad… 0.30.0 ced6857a…
 ```
 
-For multiple bases, use a YAML block scalar (`VLLM_BASES: |`) with one image per line. A `resolve` job turns the
+CI refuses a listed base that is not pinned by digest. A `resolve` job turns the
 list into a build matrix (one job per base image, `fail-fast: false` so one
 broken version does not stop the rest); a manual run can override it with a
-single `vllm_base` input. The version in the tag is derived from the base tag.
+single `vllm_base` input. The version in the tag is the one `vllm-bases` declares
+for that base, or else it is derived from the base tag.
 
 ### Custom builds and nightlies
 
-For the published 0.28.0 variant, build locally with the matching base.
+CI builds every base in `vllm-bases`. To build one locally, such as the 0.28.0
+variant, pass its pinned ref.
 
 ```sh
-docker build -f patches/Dockerfile \
-  --build-arg VLLM_BASE=vllm/vllm-openai:v0.28.0-cu129-ubuntu2404 \
-  -t vllm-patches:0.28.0 .
+BASE=$(awk '$2 == "0.28.0" { print $1 }' vllm-bases)
+docker build -f patches/Dockerfile --build-arg VLLM_BASE="$BASE" -t vllm-patches:0.28.0 .
 ```
 
 For a nightly or commit without a numeric version, pass

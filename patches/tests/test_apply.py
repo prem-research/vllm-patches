@@ -231,6 +231,79 @@ def test_digest_content_sensitive():
     assert base != M.compute_digest("0.31.0", base_ref="b")
 
 
+def test_digest_ignores_dockerfile_comments():
+    """A reworded comment must not mint a new tag; an instruction change must."""
+    orig = M.HERE
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "moe-configs").mkdir()
+        try:
+            M.HERE = d
+            text = (orig / "Dockerfile").read_text()
+            (d / "Dockerfile").write_text(text)
+            base = M.compute_digest("0.30.0", base_ref="b")
+            syntax = "# syntax=docker/dockerfile:1\n"
+            (d / "Dockerfile").write_text(text.replace(syntax, syntax + "# reworded header\n"))
+            assert M.compute_digest("0.30.0", base_ref="b") == base
+            # Above the directive, a comment demotes it to a comment too.
+            (d / "Dockerfile").write_text("# reworded header\n" + text)
+            assert M.compute_digest("0.30.0", base_ref="b") != base
+            # Comment lines inside a continuation and re-indentation are layout.
+            (d / "Dockerfile").write_text(text.replace(
+                "    && echo \"=== patch report ===\" \\\n",
+                "    # report next\n        && echo \"=== patch report ===\" \\\n"))
+            assert M.compute_digest("0.30.0", base_ref="b") == base
+            # A trailing # is an argument, not a comment: Docker passes it on.
+            (d / "Dockerfile").write_text(text.replace("COPY patches/ /opt/patches/",
+                                                       "COPY patches/ /opt/patches/  # ship the set"))
+            assert M.compute_digest("0.30.0", base_ref="b") != base
+            (d / "Dockerfile").write_text(text.replace("cp -v ", "cp -rv "))
+            assert M.compute_digest("0.30.0", base_ref="b") != base
+            (d / "Dockerfile").write_text(text.replace("# syntax=docker/dockerfile:1",
+                                                       "# syntax=docker/dockerfile:1.7"))
+            assert M.compute_digest("0.30.0", base_ref="b") != base
+        finally:
+            M.HERE = orig
+
+
+def test_dockerfile_fingerprint_heredoc_and_escape():
+    """Heredoc bodies count verbatim; # escape= changes how lines join."""
+    orig = M.HERE
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        try:
+            M.HERE = d
+            f = d / "Dockerfile"
+            f.write_text("FROM x\nRUN <<EOF\n# kept\necho hi\nEOF\n")
+            a = M.dockerfile_fingerprint()
+            assert b"# kept" in a
+            f.write_text("FROM x\nRUN <<EOF\n# changed\necho hi\nEOF\n")
+            assert M.dockerfile_fingerprint() != a
+            f.write_text("# escape=`\nFROM x\nRUN a `\n  # c\n  b\n")
+            assert M.dockerfile_fingerprint() == b"#escape=`\nFROM x\nRUN a b"
+            # Joining with or without a separating space builds different text.
+            f.write_text("FROM x\nRUN a\\\nb\n")
+            assert M.dockerfile_fingerprint() == b"FROM x\nRUN ab"
+            f.write_text("FROM x\nRUN a \\\n      b\n")
+            assert M.dockerfile_fingerprint() == b"FROM x\nRUN a b"
+            # An escaped escape char does not continue the line.
+            f.write_text("FROM x\nRUN a \\\\\nRUN b\n")
+            assert M.dockerfile_fingerprint() == b"FROM x\nRUN a \\\\\nRUN b"
+            # Indented directives still count.
+            f.write_text("  # syntax=docker/dockerfile:1\nFROM x\n")
+            assert M.dockerfile_fingerprint() == b"#syntax=docker/dockerfile:1\nFROM x"
+            # Heredoc markers: whole words in RUN/COPY/ADD shell form only.
+            f.write_text("FROM x\nCOPY --chmod=755 <<-\"E-1\" /s\n\t# body\n\tE-1\n# gone\n")
+            assert M.dockerfile_fingerprint().endswith(b"\t# body\n\tE-1")
+            f.write_text("FROM x\nLABEL a=<<EOF\n# gone\nRUN [\"cat\", \"<<EOF\"]\n# gone\n")
+            assert b"gone" not in M.dockerfile_fingerprint()
+            # Not at the top: an ordinary comment, so the backslash default holds.
+            f.write_text("FROM x\n# escape=`\nRUN a \\\n  b\n")
+            assert M.dockerfile_fingerprint() == b"FROM x\nRUN a b"
+        finally:
+            M.HERE = orig
+
+
 def test_digest_covers_moe_configs():
     """Every shipped tuned MoE config is valid JSON and perturbs the digest."""
     import json
@@ -322,6 +395,12 @@ def _build_preimage(root: Path, diff: str):
             elif ln.startswith("-"):
                 old_ln += 1
                 files[cur][old_ln] = ln[1:]
+            elif ln == "":
+                # A bare empty line is an empty context line, as the engine
+                # itself parses it. Skipping it dropped the context a hunk
+                # needs, so a valid patch failed against its own pre-image.
+                old_ln += 1
+                files[cur][old_ln] = ""
             # '+' lines are new-side only; '\' is no-newline marker
         i += 1
     for rel, entries in files.items():

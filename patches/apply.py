@@ -228,6 +228,90 @@ def _effective_version(version):
     return version
 
 
+def dockerfile_fingerprint():
+    """The Dockerfile's instructions as BuildKit sees them, minus comments.
+
+    The tag is a content identity, so a reworded comment must not mint a new
+    one. This follows BuildKit's parser rules: parser directives only at the
+    top, whole-line comments dropped (inside continuations too), the escape
+    character set by ``# escape=``, heredoc bodies kept verbatim. A ``#``
+    anywhere else is an argument (for RUN, the shell decides), so it counts.
+    """
+    path = HERE / "Dockerfile"
+    if not path.is_file():
+        return b""
+    lines = path.read_text(errors="replace").splitlines()
+    out, escape, i = [], "\\", 0
+    # Parser directives: "# key=value" before any comment, blank or instruction.
+    while i < len(lines):
+        m = _DIRECTIVE.match(lines[i].lstrip())
+        if not m or m.group(1).lower() not in ("syntax", "escape", "check"):
+            break
+        key, val = m.group(1).lower(), m.group(2).strip()
+        if key == "escape":
+            escape = val
+        out.append(f"#{key}={val}")
+        i += 1
+    # BuildKit: the escape char ends a line unless it is itself escaped.
+    e = re.escape(escape)
+    cont = re.compile(rf"(^|[^{e}]){e}[ \t]*$")
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue  # blank or comment line: nothing reaches the build
+        inst = line.strip()
+        while cont.search(inst) and i < len(lines):
+            head = cont.sub(r"\1", inst)
+            nxt = lines[i]
+            i += 1
+            if not nxt.strip() or nxt.lstrip().startswith("#"):
+                continue  # BuildKit drops these inside a continuation too
+            # Indentation is layout; whether a separator exists is not.
+            sep = " " if head != head.rstrip() or nxt != nxt.lstrip() else ""
+            inst = head.rstrip() + sep + nxt.strip()
+        inst = cont.sub(r"\1", inst).rstrip()
+        word, _, rest = inst.partition(" ")
+        out.append(word.upper() + (" " + rest if rest else ""))
+        # Heredoc bodies are file or script content, comments included.
+        for dash, name in _heredocs(inst):
+            while i < len(lines):
+                body = lines[i]
+                i += 1
+                out.append(body)
+                if (body.lstrip("\t") if dash else body) == name:
+                    break
+    return "\n".join(out).encode()
+
+
+_DIRECTIVE = re.compile(r"^#\s*([A-Za-z]+)\s*=\s*(.*)$")
+_HEREDOC = re.compile(r"^\d*<<(-?)([^<]+)$")
+
+
+def _heredocs(inst):
+    """(chomp, name) per heredoc BuildKit would read after this instruction.
+
+    Only RUN, COPY and ADD (also under ONBUILD) in shell form take heredocs,
+    and a marker is a whole word: ``<<EOF``, ``<<-EOF``, ``3<<"EOF"``.
+    """
+    words = inst.split()
+    if words and words[0].upper() == "ONBUILD":
+        words = words[1:]
+    if not words or words[0].upper() not in ("RUN", "COPY", "ADD"):
+        return []
+    args = words[1:]
+    while args and args[0].startswith("--"):
+        args = args[1:]  # --mount=..., --chmod=...: flags precede the body
+    if args and args[0].startswith("["):
+        return []  # JSON form
+    found = []
+    for w in args:
+        m = _HEREDOC.match(w)
+        if m:
+            found.append((m.group(1), m.group(2).replace('"', "").replace("'", "")))
+    return found
+
+
 def compute_digest(version, base_ref=""):
     """Deterministic content digest for the image produced for ``version``.
 
@@ -265,9 +349,7 @@ def compute_digest(version, base_ref=""):
         blob.update(b"\0" + (meta.get("guard-must-contain") or "").encode())
         blob.update(b"\0diff\0" + diff.encode())
         h.update(blob.digest())
-    dockerfile = HERE / "Dockerfile"
-    if dockerfile.is_file():
-        h.update(b"dockerfile\0" + dockerfile.read_bytes())
+    h.update(b"dockerfile\0" + dockerfile_fingerprint())
     # Tuned fused-MoE kernel configs are copied into the image verbatim.
     for cf in sorted((HERE / "moe-configs").glob("*.json"), key=lambda p: p.name):
         h.update(b"moe-config\0" + cf.name.encode() + b"\0" + cf.read_bytes())

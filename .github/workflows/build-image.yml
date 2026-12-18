@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       vllm_base:
-        description: "Build ONLY this base (overrides the VLLM_BASES list)"
+        description: "Build ONLY this base (overrides the vllm-bases list)"
         required: false
         default: ""
       nightly_as:
@@ -19,14 +19,12 @@ on:
     branches: [main]
     paths:
       - "patches/**"
+      - "vllm-bases"
       - ".github/workflows/build-image.yml"
 
 permissions:
   contents: read
   packages: write
-
-env:
-  VLLM_BASES: vllm/vllm-openai:v0.30.0
 
 jobs:
   resolve:
@@ -45,14 +43,65 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys
           manual = os.environ.get("INPUT_VLLM_BASE", "").strip()
+          # vllm-bases: "<repo:tag@sha256:...> <version> <upstream commit>" per
+          # line, the same three columns ci.yml reads. refs keeps each ref as
+          # written, digest included: that is what the build receives. pinned
+          # maps the digest-free ref to its pinned ref and declared version.
+          refs, pinned = [], {}
+          for n, line in enumerate(pathlib.Path("vllm-bases").read_text().splitlines(), 1):
+              line = line.split("#", 1)[0].strip()
+              if not line:
+                  continue
+              cols = line.split()
+              if len(cols) < 3:
+                  sys.exit(f"vllm-bases:{n}: want <ref@sha256:...> <version> <commit>, got {line!r}")
+              ref, ver = cols[0], cols[1]
+              # A tag can move; only a digest pins the base. Refuse an unpinned
+              # base, which would silently ship a different image under the same tag.
+              if "@sha256:" not in ref:
+                  sys.exit(f"vllm-bases:{n}: base is not pinned by digest: {ref!r}")
+              refs.append(ref)
+              pinned[ref.split("@", 1)[0]] = (ref, ver)
+
+          def resolve_digest(ref):
+              """The digest a tag points at now, or "" if it can't be read."""
+              try:
+                  r = subprocess.run(
+                      ["docker", "buildx", "imagetools", "inspect", ref,
+                       "--format", "{{json .Manifest}}"],
+                      capture_output=True, text=True)
+                  return json.loads(r.stdout)["digest"] if r.returncode == 0 else ""
+              except (OSError, ValueError, KeyError, TypeError):
+                  return ""  # no docker/buildx, or unexpected output
+
+          entries = refs
           if manual:
+              # A manual tag that still resolves to the listed digest is the listed
+              # base: build the pinned ref so it reuses the same image tag. A tag
+              # that has moved, or a different digest, is a different base.
+              hit = pinned.get(manual.split("@", 1)[0])
+              if hit and "@" not in manual:
+                  now = resolve_digest(manual)
+                  if now and now == hit[0].split("@", 1)[1]:
+                      print(f"{manual} resolves to the pinned {hit[0]}")
+                      manual = hit[0]
+                  else:
+                      print(f"{manual} resolves to {now or 'unknown'}, not the pinned {hit[0]}")
               entries = [manual]
-          else:
-              entries = [b for b in os.environ["VLLM_BASES"].splitlines() if b.strip()]
           out = []
           for b in entries:
-              tag = b.rsplit(":", 1)[-1]        # v0.30.0 | nightly-<sha> | glm52-cu130
-              ver = tag.lstrip("v")            # 0.30.0 | nightly-<sha> | glm52-cu130
+              # Strip the digest, then the path: a registry host may carry a port.
+              ref = b.split("@", 1)[0]
+              last = ref.rsplit("/", 1)[-1]
+              tag = last.rsplit(":", 1)[-1] if ":" in last else ""
+              ver = tag.lstrip("v")            # v0.30.0 | nightly-<sha> | glm52-cu130
+              # vllm-bases names the version the tag stands for: a suffixed tag
+              # (v0.28.0-cu129-ubuntu2404) is 0.28.0, a nightly is the release
+              # line. It selects the patches and names the output tag.
+              if ref in pinned:
+                  ver = pinned[ref][1]
+              if not ver:
+                  sys.exit(f"base has no tag: {b!r}; write it as repo:tag@sha256:...")
               # A semver tag needs no hint. A nightly/commit tag needs
               # PATCH_NIGHTLY_AS to declare the release line it stands in for;
               # otherwise range-gated patches are skipped (build still ok if
@@ -68,7 +117,11 @@ jobs:
                   [sys.executable, "patches/apply.py", "digest",
                    "--version", ver, "--base", b],
                   capture_output=True, text=True, env=env)
-              digest = r.stdout.strip() if r.returncode == 0 else "unknown"
+              # No fallback: a placeholder digest would name a tag that, once
+              # pushed, makes every later build of this version look done.
+              digest = r.stdout.strip()
+              if r.returncode != 0 or not digest:
+                  sys.exit(f"patch digest failed for {b!r}:\n{r.stderr}")
               out.append({"base": b, "ver": ver, "nightly_as": nightly_as,
                           "digest": digest})
           pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a").write(
