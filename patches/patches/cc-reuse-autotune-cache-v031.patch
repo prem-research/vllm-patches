@@ -1,0 +1,101 @@
+# patch: cc-reuse-autotune-cache-v031
+# severity: required
+# vllm: "==0.31.0"
+# target: vllm/model_executor/warmup/kernel_warmup.py
+# guard-must-contain: "fi_utils.autotune(tune_mode=True, **autotune_kwargs),"
+#
+# With VLLM_CC_REUSE_AUTOTUNE_CACHE=1 and a cache FlashInfer accepts, warm up
+# outside tuning mode so nothing is profiled again. vLLM otherwise loads the
+# cache and re-tunes: about 55 of 90 minutes of start-up on B200 under CC.
+# A missing or rejected cache tunes as before. Not yet run on GPUs.
+#
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -349,7 +349,7 @@
+ 
+ 
+ def _run_flashinfer_autotune_dummy_runs(
+-    runner: "GPUModelRunner", *, skip_attn: bool = False
++    runner: "GPUModelRunner", *, skip_attn: bool = False, tune_mode: bool = True
+ ) -> None:
+     import vllm.utils.flashinfer as fi_utils
+ 
+@@ -361,7 +361,7 @@
+             num_tokens,
+             tuning_buckets,
+         )
+-        with fi_utils.autotune(tuning_buckets=tuning_buckets):
++        with fi_utils.autotune(tune_mode=tune_mode, tuning_buckets=tuning_buckets):
+             runner._dummy_run(
+                 num_tokens=num_tokens,
+                 skip_eplb=True,
+@@ -447,7 +447,26 @@
+         with open(cache_path, "rb") as f:
+             cached_results = f.read()
+     cached_results = world.broadcast_object(cached_results, src=0)
+-    if cached_results is not None:
++    # CC opt-in: FlashInfer only returns cached tactics outside tuning mode.
++    import os as _cc_os
++
++    cc_reuse_wanted = _cc_os.environ.get("VLLM_CC_REUSE_AUTOTUNE_CACHE") == "1"
++    cc_reuse = False
++    if cached_results is not None and cc_reuse_wanted:
++        import tempfile as _cc_tempfile
++
++        # Load a private copy: the cache directory may be read-only.
++        with _cc_tempfile.NamedTemporaryFile(suffix=".json") as cc_file:
++            cc_file.write(cached_results)
++            cc_file.flush()
++            cc_reuse = bool(tuner.load_configs(cc_file.name))
++        if is_leader:
++            logger.info_once(
++                "FlashInfer autotune cache %s: %s",
++                cache_path,
++                "reused, profiling skipped" if cc_reuse else "rejected, tuning",
++            )
++    elif cached_results is not None:
+         write_flashinfer_autotune_cache(cache_path, cached_results)
+         world.barrier()
+         tuner.load_configs(str(cache_path))
+@@ -457,7 +476,7 @@
+     try:
+         with (
+             torch.inference_mode(),
+-            fi_utils.autotune(tune_mode=True, **autotune_kwargs),
++            fi_utils.autotune(tune_mode=not cc_reuse, **autotune_kwargs),
+         ):
+             hisparse_enabled = (
+                 runner.vllm_config.attention_config.hisparse_config is not None
+@@ -466,17 +485,26 @@
+                 # HiSparse hot-buffer attention is bounded by decode batch
+                 # size, not the prefill-sized batch used for the full model.
+                 autotune_hisparse_flashinfer_attention(runner)
+-            _run_flashinfer_autotune_dummy_runs(runner, skip_attn=hisparse_enabled)
++            # The dummy runs open their own context, which tunes by default.
++            _run_flashinfer_autotune_dummy_runs(
++                runner, skip_attn=hisparse_enabled, tune_mode=not cc_reuse
++            )
+             replayssm_autotune_warmup(runner)
+             _autotune_kimi_k3_kda_qkvg(runner.get_model())
+         with torch.inference_mode():
+-            _run_flashinfer_bf16_autotune_dummy_run(
+-                runner, skip_ops=skip_ops, skip_attn=hisparse_enabled
+-            )
++            if not cc_reuse:
++                _run_flashinfer_bf16_autotune_dummy_run(
++                    runner, skip_ops=skip_ops, skip_attn=hisparse_enabled
++                )
+     finally:
+         set_autotune_process_group(None)
+ 
+     if world.world_size > 1:
+         world.barrier()
+-    if is_leader:
+-        tuner.save_configs(str(cache_path))
++    if is_leader and not cc_reuse:
++        try:
++            tuner.save_configs(str(cache_path))
++        except OSError:
++            if not cc_reuse_wanted:
++                raise
++            logger.warning("Could not save the FlashInfer autotune cache to %s", cache_path)

@@ -27,6 +27,7 @@ python3 -c 'import vllm; print(vllm.__version__)'
 
 | vLLM | Docker tag | What’s included |
 | --- | --- | --- |
+| 0.31.0 | `0.31.0-cc-latest` | [16 patches](patches/README.md#vllm-0310): the 0.30 fixes and copy deferral carried forward, dual TP4 and optional piecewise graph sizes |
 | 0.30.0 | `0.30.0-cc-latest` | 14 patches, including sampling cache, deferred output copies and DeepSeek fixes |
 | 0.28.0 | `0.28.0-cu129-ubuntu2404-cc-latest` | Deferred token copies for the V1 runner |
 

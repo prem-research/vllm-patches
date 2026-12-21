@@ -1,0 +1,54 @@
+# patch: cc-cache-idx-mapping-v031
+# severity: required
+# vllm: "==0.31.0"
+# target: vllm/v1/worker/gpu/model_runner.py
+# guard-must-contain: "idx_mapping_np, device=self.device, dtype=torch.int32"
+#
+# 0.31.0 form of cc-cache-idx-mapping: reuse the request-index device tensor
+# while the mapping is unchanged. 0.31.0 uploads it as int32.
+# Gated by VLLM_CC_CACHE_IDX_MAPPING=1.
+#
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -181,6 +181,30 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+ logger = init_logger(__name__)
+ 
+ 
++def _cc_get_idx_mapping(runner, mapping):
++    """Reuse the request-index device tensor while its values are unchanged."""
++    import os
++
++    def upload():
++        return async_tensor_h2d(mapping, device=runner.device, dtype=torch.int32)
++
++    if os.environ.get("VLLM_CC_CACHE_IDX_MAPPING") != "1":
++        return upload()
++    if torch.cuda.is_current_stream_capturing():
++        return upload()
++    cached = getattr(runner, "_cc_idx_mapping_cache", None)
++    if (
++        cached is not None
++        and cached[0].shape == mapping.shape
++        and np.array_equal(cached[0], mapping)
++    ):
++        return cached[1]
++    tensor = upload()
++    # Fresh tensor and CPU copy: earlier batches and the caller keep theirs.
++    runner._cc_idx_mapping_cache = (mapping.copy(), tensor)
++    return tensor
++
++
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.vllm_config = vllm_config
+@@ -1333,9 +1357,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         req_ids = batch_req_state.req_ids
+         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
+         idx_mapping_np = batch_req_state.idx_mapping_np
+-        idx_mapping = async_tensor_h2d(
+-            idx_mapping_np, device=self.device, dtype=torch.int32
+-        )
++        idx_mapping = _cc_get_idx_mapping(self, idx_mapping_np)
+         num_reqs = len(req_ids)
+ 
+         # Get the number of draft tokens for each request.

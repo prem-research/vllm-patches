@@ -117,6 +117,37 @@ def test_py_apply_and_reverse():
         assert not ok3
 
 
+_CREATE = (
+    "--- /dev/null\n"
+    "+++ b/pkg/new_mod.py\n"
+    "@@ -0,0 +1,2 @@\n"
+    "+line one\n"
+    "+line two\n"
+)
+
+
+def test_py_reverse_create_requires_the_created_file():
+    # Regression: a missing created file was reported "already-applied".
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "pkg").mkdir()
+        ok, _ = M.py_apply_diff(d, _CREATE, reverse=True, dry_run=True)
+        assert not ok
+        (d / "pkg/new_mod.py").write_text("something else\n")
+        ok, _ = M.py_apply_diff(d, _CREATE, reverse=True, dry_run=True)
+        assert not ok
+        (d / "pkg/new_mod.py").unlink()
+        ok, msg = M.py_apply_diff(d, _CREATE, dry_run=False)
+        assert ok, msg
+        assert (d / "pkg/new_mod.py").read_text().startswith("line one\nline two")
+        ok, _ = M.py_apply_diff(d, _CREATE, reverse=True, dry_run=True)
+        assert ok
+        # `patch` keeps the final newline; that still counts as applied.
+        (d / "pkg/new_mod.py").write_text("line one\nline two\n")
+        ok, _ = M.py_apply_diff(d, _CREATE, reverse=True, dry_run=True)
+        assert ok
+
+
 def test_py_apply_no_fuzz_rejects_bad_context():
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)

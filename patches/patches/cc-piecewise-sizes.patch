@@ -1,0 +1,62 @@
+# patch: cc-piecewise-sizes
+# severity: required
+# vllm: "==0.31.0"
+# target: vllm/v1/worker/gpu/cudagraph_utils.py
+# guard-must-contain: "def _init_candidates(self) -> None:"
+# Opt in with VLLM_CC_PIECEWISE_SIZES. Keep all configured decode sizes.
+# The existing candidate builder maps mixed batches to the next retained size.
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import gc
+ import itertools
++import os
+ from collections import defaultdict
+ from collections.abc import Callable, Iterable
+ from contextlib import ExitStack
+@@ -59,6 +60,22 @@
+     slot_mappings: dict[str, torch.Tensor]
+
+
++def _cc_piecewise_sizes(capture_sizes):
++    """Filter mixed graph sizes without changing decode descriptors."""
++    raw = os.getenv("VLLM_CC_PIECEWISE_SIZES", "").strip()
++    if not raw:
++        return None
++    try:
++        sizes = {int(field) for field in raw.split(",")}
++    except ValueError as exc:
++        raise ValueError("VLLM_CC_PIECEWISE_SIZES requires comma-separated integers") from exc
++    if min(sizes) <= 0 or not sizes.issubset(capture_sizes):
++        raise ValueError("VLLM_CC_PIECEWISE_SIZES must use configured capture sizes")
++    if max(capture_sizes) not in sizes:
++        raise ValueError("VLLM_CC_PIECEWISE_SIZES must retain the largest capture size")
++    return sizes
++
++
+ @dataclass(frozen=True)
+ class BatchExecutionDescriptor:
+     """Describes the shape of the batch and CG mode to run; this is used to make shape
+@@ -256,6 +273,11 @@
+         max_decode_tokens = self.max_num_reqs * self.decode_query_len
+         decode_mode = self.cudagraph_mode.decode_mode()
+         mixed_mode = self.cudagraph_mode.mixed_mode()
++        piecewise_sizes = (
++            _cc_piecewise_sizes(capture_sizes)
++            if mixed_mode == CUDAGraphMode.PIECEWISE
++            else None
++        )
+         separate_decode_routine = self.cudagraph_mode.separate_routine()
+         max_cg_capture_size = self.compilation_config.max_cudagraph_capture_size
+
+@@ -339,6 +361,9 @@
+                         ubatch_desc not in descs_by_mode[decode_mode]
+                     ):
+                         descs_by_mode[decode_mode].append(ubatch_desc)
++
++            if piecewise_sizes is not None and num_tokens not in piecewise_sizes:
++                continue
+
+             # recoverSSM cannot capture a dummy query wider than its workspace.
+             if mixed_mode and (

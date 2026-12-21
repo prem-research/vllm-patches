@@ -1,0 +1,55 @@
+# patch: cc-defer-draft-copy-v031
+# severity: required
+# vllm: "==0.31.0"
+# target: vllm/v1/worker/gpu/spec_decode/utils.py
+# guard-must-contain: "self.draft_tokens_np = async_copy_to_np(draft_tokens)"
+#
+# With VLLM_CC_DEFER_DRAFT_COPY=1, structured-output batches keep new drafts
+# on the device and read them back in get_draft_tokens. Under CC the eager
+# copy is synchronous and holds the step's sampled tokens until drafting ends.
+# Not yet measured on hardware.
+#
+--- a/vllm/v1/worker/gpu/spec_decode/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/utils.py
+@@ -36,6 +36,12 @@ class DraftTokensHandler:
+         self.req_ids: list[str] = []
+         self.draft_tokens_np: np.ndarray | None = None
+         self.num_draft_tokens: int = 0
++        # CC opt-in: device-side drafts awaiting readback in get_draft_tokens.
++        import os as _cc_os
++
++        self._cc_defer = _cc_os.environ.get("VLLM_CC_DEFER_DRAFT_COPY") == "1"
++        self._cc_pending: torch.Tensor | None = None
++        self._cc_ready = torch.cuda.Event(blocking=True)
+ 
+     def set_draft_tokens(
+         self, input_batch: InputBatch, draft_tokens: torch.Tensor
+@@ -48,6 +54,14 @@ class DraftTokensHandler:
+             self.draft_tokens_np = None
+             return
+ 
++        if self._cc_defer:
++            # Under CC the D2H below waits for the drafter and holds back this
++            # step's sampled tokens. No later step rewrites this fresh gather.
++            self.draft_tokens_np = None
++            self._cc_pending = draft_tokens
++            self._cc_ready.record(torch.cuda.current_stream(self.device))
++            return
++
+         # For spec decoding + structured outputs, we must transfer the
+         # draft tokens back to the scheduler for grammar validation.
+         current_stream = torch.cuda.current_stream(self.device)
+@@ -61,6 +75,13 @@ class DraftTokensHandler:
+             self.copy_event.record()
+ 
+     def get_draft_tokens(self) -> DraftTokenIds | None:
++        pending, self._cc_pending = self._cc_pending, None
++        if pending is not None:
++            # Wait for the drafter only, not for work queued after it.
++            self._cc_ready.synchronize()
++            with torch.cuda.stream(self.copy_stream):
++                draft_token_ids = pending.to("cpu").tolist()
++            return DraftTokenIds(self.req_ids, draft_token_ids)
+         if self.draft_tokens_np is not None:
+             self.copy_event.synchronize()
+             draft_token_ids = self.draft_tokens_np.tolist()

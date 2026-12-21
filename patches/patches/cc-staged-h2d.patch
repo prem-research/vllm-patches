@@ -1,6 +1,6 @@
 # patch: cc-staged-h2d
 # severity: required
-# vllm: ">=0.30.0 <0.31.0"
+# vllm: ">=0.30.0 <0.32.0"
 # target: vllm/v1/worker/gpu/buffer_utils.py
 # guard-must-contain: "return self._uva[:n] if n is not None else self._uva"
 #

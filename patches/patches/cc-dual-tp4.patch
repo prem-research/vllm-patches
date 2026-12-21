@@ -1,0 +1,243 @@
+# patch: cc-dual-tp4
+# severity: required
+# vllm: "==0.31.0"
+# creates: vllm/entrypoints/cc_dual_tp4.py
+# Opt in with python3 -m vllm.entrypoints.cc_dual_tp4.
+# Run two independent TP4 engines and distribute TCP connections on port 8001.
+--- /dev/null
++++ b/vllm/entrypoints/cc_dual_tp4.py
+@@ -0,0 +1,234 @@
++"""Serve two independent TP4 engines. Keep each TCP stream on one engine."""
++
++import asyncio
++import itertools
++import os
++import signal
++import sys
++from pathlib import Path
++
++HOST = "127.0.0.1"
++PORTS = (18001, 18002)
++LISTEN = ("0.0.0.0", 8001)
++
++
++async def copy_stream(reader, writer):
++    while data := await reader.read(65536):
++        writer.write(data)
++        await writer.drain()
++    writer.write_eof()
++
++
++def is_health_check(line):
++    method, _, rest = line.partition(b" ")
++    path = rest.partition(b" ")[0].partition(b"?")[0]
++    return method in (b"GET", b"HEAD") and path == b"/health"
++
++
++async def forward(client, upstream, downstream, all_healthy):
++    # /health is answered here only as a connection's first request.
++    first = await client.readline()
++    if is_health_check(first):
++        status = b"200 OK" if all_healthy() else b"503 Service Unavailable"
++        downstream.write(
++            b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
++        )
++        await downstream.drain()
++        # Closing the unused engine connection ends the relay.
++        upstream.close()
++        return
++    upstream.write(first)
++    await copy_stream(client, upstream)
++
++
++async def relay(client, downstream, port, all_healthy=lambda: True):
++    upstream = None
++    try:
++        engine, upstream = await asyncio.open_connection(HOST, port)
++        async with asyncio.TaskGroup() as group:
++            to_engine = group.create_task(forward(client, upstream, downstream, all_healthy))
++            await copy_stream(engine, downstream)
++            # The engine closed the stream, so drop an idle client too.
++            to_engine.cancel()
++    except* (OSError, ValueError):
++        # ValueError: a request line longer than the stream buffer limit.
++        pass
++    finally:
++        downstream.close()
++        if upstream:
++            upstream.close()
++
++
++async def healthy(port):
++    try:
++        async with asyncio.timeout(5):
++            reader, writer = await asyncio.open_connection(HOST, port)
++            try:
++                writer.write(
++                    b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
++                )
++                await writer.drain()
++                return (await reader.readline()).split()[1:2] == [b"200"]
++            finally:
++                writer.close()
++    except OSError:
++        return False
++
++
++def engine(index, args):
++    home = Path(f"/tmp/replica-{index}")
++    home.mkdir(mode=0o700, exist_ok=True)
++    # Share one Hugging Face cache; resolve it before HOME changes below.
++    hf_home = os.environ.get("HF_HOME") or os.path.join(
++        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
++        "huggingface",
++    )
++    env = dict(
++        os.environ,
++        HF_HOME=hf_home,
++        HOME=str(home),
++        CUDA_VISIBLE_DEVICES="0,1,2,3" if index == 0 else "4,5,6,7",
++        VLLM_HOST_IP=HOST,
++        VLLM_PORT=str(29000 + 1000 * index),
++        VLLM_CACHE_ROOT=str(home / ".cache/vllm"),
++        TORCH_EXTENSIONS_DIR=str(home / ".cache/deepseek-stock-torch-extensions"),
++        NUMBA_CACHE_DIR=str(home / "numba-cache"),
++        TRITON_CACHE_DIR=str(home / ".triton/cache"),
++        TORCHINDUCTOR_CACHE_DIR=str(home / "inductor"),
++        XDG_CACHE_HOME=str(home / ".cache"),
++    )
++    return ["vllm", *serve_args(index, args)], env
++
++
++def serve_args(index, args):
++    # The launcher's flags come last, so they override the user's values.
++    return [
++        "serve",
++        *args,
++        "--tensor-parallel-size",
++        "4",
++        "--host",
++        HOST,
++        "--port",
++        str(PORTS[index]),
++    ]
++
++
++def parse_engine_args(args):
++    """Parse the engine command line the way `vllm serve` does."""
++    from vllm.entrypoints.launchers.cli_args import make_arg_parser
++    from vllm.utils.argparse_utils import FlexibleArgumentParser
++
++    parser = FlexibleArgumentParser()
++    make_arg_parser(parser.add_subparsers().add_parser("serve"))
++    return parser.parse_args(serve_args(0, args))
++
++
++def check_args(ns):
++    """Reject settings that stop each engine serving HTTP on four GPUs."""
++    bad = [
++        flag
++        for flag, value in (
++            ("--uds", ns.uds),
++            ("--headless", ns.headless),
++            ("--grpc", ns.grpc),
++            ("--pipeline-parallel-size", ns.pipeline_parallel_size != 1),
++            ("--data-parallel-size", ns.data_parallel_size != 1),
++        )
++        if value
++    ]
++    if bad:
++        raise ValueError("The dual TP4 launcher does not support " + ", ".join(bad))
++
++
++async def serve(args):
++    ns = parse_engine_args(args)
++    check_args(ns)
++    # Give engines their configured drain time before forcing them down.
++    grace = 20 + (getattr(ns, "shutdown_timeout", 0) or 0)
++    workers = []
++    server = None
++    stopping = False
++    loop = asyncio.get_running_loop()
++    current = asyncio.current_task()
++
++    def on_signal():
++        # Interrupt the main loop once. Ignore repeats so cleanup can finish.
++        nonlocal stopping
++        if not stopping:
++            stopping = True
++            current.cancel()
++
++    for sig in (signal.SIGINT, signal.SIGTERM):
++        loop.add_signal_handler(sig, on_signal)
++    try:
++        # VLLM_CC_DUAL_TP4_STAGGER_START=1 starts the second engine only once
++        # the first is healthy.
++        parallel = os.environ.get("VLLM_CC_DUAL_TP4_STAGGER_START") != "1"
++
++        async def wait_healthy(port):
++            while not await healthy(port):
++                if any(p.returncode is not None for p in workers):
++                    raise RuntimeError("An engine exited during startup")
++                await asyncio.sleep(5)
++
++        for i, port in enumerate(PORTS):
++            cmd, env = engine(i, args)
++            proc = await asyncio.create_subprocess_exec(*cmd, env=env, start_new_session=True)
++            workers.append(proc)
++            if not parallel:
++                await wait_healthy(port)
++        if parallel:
++            for port in PORTS:
++                await wait_healthy(port)
++        ports = itertools.cycle(PORTS)
++        failures = 0
++
++        async def dispatch(reader, writer):
++            # Routing continues after a failed check; /health reports 503.
++            await relay(reader, writer, next(ports), lambda: failures == 0)
++
++        server = await asyncio.start_server(dispatch, *LISTEN)
++        while True:
++            if any(p.returncode is not None for p in workers):
++                raise RuntimeError("An engine exited")
++            ok = await asyncio.gather(*(healthy(p) for p in PORTS))
++            failures = 0 if all(ok) else failures + 1
++            if failures >= 6:
++                raise RuntimeError("Engine health check failed six times")
++            await asyncio.sleep(10)
++    finally:
++        stopping = True
++        # Stop engines first; their exit closes connections and ends relays.
++        if server:
++            server.close()
++        for proc in workers:
++            try:
++                os.killpg(proc.pid, signal.SIGTERM)
++            except ProcessLookupError:
++                pass
++        try:
++            async with asyncio.timeout(grace):
++                await asyncio.gather(*(p.wait() for p in workers))
++        except TimeoutError:
++            for proc in workers:
++                try:
++                    os.killpg(proc.pid, signal.SIGKILL)
++                except ProcessLookupError:
++                    pass
++            await asyncio.gather(*(p.wait() for p in workers))
++        if server:
++            try:
++                async with asyncio.timeout(5):
++                    await server.wait_closed()
++            except TimeoutError:
++                pass
++        for sig in (signal.SIGINT, signal.SIGTERM):
++            loop.remove_signal_handler(sig)
++
++
++if __name__ == "__main__":
++    try:
++        asyncio.run(serve(sys.argv[1:]))
++    except asyncio.CancelledError:
++        pass

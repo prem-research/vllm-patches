@@ -1,6 +1,6 @@
 # patch: cc-trtllm-ar8-workspace
 # severity: required
-# vllm: ">=0.30.0 <0.31.0"
+# vllm: ">=0.30.0 <0.32.0"
 # target: vllm/distributed/device_communicators/flashinfer_all_reduce.py
 # guard-must-contain: self.max_num_tokens = 0
 #

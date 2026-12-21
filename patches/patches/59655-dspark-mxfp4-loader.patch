@@ -1,6 +1,6 @@
 # patch: 59655-dspark-mxfp4-loader
 # severity: required
-# vllm: ">=0.30.0 <0.31.0"
+# vllm: ">=0.30.0 <0.32.0"
 # target: vllm/models/deepseek_v41/quant_config.py
 # guard-must-contain: "class DeepseekV4FP8Config"
 # Backport of https://github.com/vllm-project/vllm/pull/59655

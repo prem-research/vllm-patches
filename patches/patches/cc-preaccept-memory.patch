@@ -1,0 +1,132 @@
+# patch: cc-preaccept-memory
+# severity: required
+# vllm: "==0.31.0"
+# target: vllm/entrypoints/cli/main.py
+# creates: vllm/cc_preaccept.py
+# guard-must-contain: "if maybe_run_omni():"
+#
+# With VLLM_CC_PREACCEPT_MEMORY=1, `vllm serve` touches the guest's free memory
+# once before it starts, so a TDX or SEV-SNP guest accepts it up front. Under
+# lazy acceptance the NVIDIA driver's large allocations failed during CUDA graph
+# capture on about one start in four (B200, 768 GiB guest). Does nothing where
+# /proc/meminfo reports no unaccepted memory.
+# VLLM_CC_PREACCEPT_HEADROOM_GIB (default 24) is left untouched.
+#
+--- /dev/null
++++ b/vllm/cc_preaccept.py
+@@ -0,0 +1,100 @@
++"""Accept a confidential guest's memory before any engine starts.
++
++TDX and SEV-SNP guests can boot with most memory unaccepted; the kernel then
++accepts it in small steps as it runs low. Large contiguous requests, such as
++the NVIDIA driver's during CUDA graph capture, can fail meanwhile. Touching
++the memory once makes the kernel accept it up front.
++
++Opt in with VLLM_CC_PREACCEPT_MEMORY=1. Does nothing where /proc/meminfo
++reports no unaccepted memory.
++"""
++
++import fcntl
++import mmap
++import os
++import select
++import tempfile
++import time
++
++MEMINFO = "/proc/meminfo"
++MADV_POPULATE_WRITE = 23
++GIB = 1 << 30
++
++
++def _meminfo(key):
++    try:
++        with open(MEMINFO) as f:
++            for line in f:
++                if line.startswith(key + ":"):
++                    return int(line.split()[1]) * 1024
++    except OSError:
++        pass
++    return 0
++
++
++def _populate(size):
++    region = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
++    region.madvise(MADV_POPULATE_WRITE)
++    return region
++
++
++def _touch(total, procs):
++    """Fault in `total` bytes across `procs` processes; return how many finished."""
++    size = total // procs >> 21 << 21
++    if size <= 0:
++        return 0
++    rd, wr = os.pipe()
++    kids = set()
++    for _ in range(procs):
++        pid = os.fork()
++        if pid == 0:
++            os.close(rd)
++            try:
++                region = _populate(size)  # noqa: F841
++                os.write(wr, b"1")
++                # Hold the pages until every process has finished.
++                time.sleep(3600)
++            finally:
++                os._exit(0)
++        kids.add(pid)
++    os.close(wr)
++    done = 0
++    while done < procs and kids:
++        if select.select([rd], [], [], 2)[0]:
++            done += len(os.read(rd, procs))
++        for pid in list(kids):
++            if os.waitpid(pid, os.WNOHANG)[0]:
++                kids.discard(pid)  # died before finishing, e.g. out of memory
++    os.close(rd)
++    for pid in kids:
++        os.kill(pid, 9)
++    for pid in kids:
++        os.waitpid(pid, 0)
++    return done
++
++
++def preaccept_memory(log=lambda line: print(line, flush=True)):
++    if os.environ.get("VLLM_CC_PREACCEPT_MEMORY") != "1":
++        return
++    headroom = int(os.environ.get("VLLM_CC_PREACCEPT_HEADROOM_GIB", "24")) * GIB
++    lock_path = os.path.join(tempfile.gettempdir(), "vllm-cc-preaccept.lock")
++    # Several servers can start in one guest; only the first does the work.
++    with open(lock_path, "w") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        free, unaccepted = _meminfo("MemFree"), _meminfo("Unaccepted")
++        total = free - headroom
++        if unaccepted <= headroom or total <= 0:
++            return
++        procs = os.cpu_count() or 1
++        log(
++            f"pre-accept: MemFree {free // GIB} GiB, Unaccepted "
++            f"{unaccepted // GIB} GiB, touching {total // GIB} GiB in "
++            f"{procs} processes"
++        )
++        start = time.time()
++        done = _touch(total, procs)
++        log(
++            f"pre-accept: {done}/{procs} processes finished in "
++            f"{time.time() - start:.0f}s, Unaccepted now "
++            f"{_meminfo('Unaccepted') // GIB} GiB"
++        )
+--- a/vllm/entrypoints/cli/main.py
++++ b/vllm/entrypoints/cli/main.py
+@@ -37,6 +37,12 @@
+ 
+ 
+ def main():
++    # Opt-in (VLLM_CC_PREACCEPT_MEMORY=1): accept guest memory before serving.
++    if sys.argv[1:2] == ["serve"]:
++        from vllm.cc_preaccept import preaccept_memory
++
++        preaccept_memory()  # logging is not configured yet; it prints
++
+     if maybe_run_omni():
+         return
+ 

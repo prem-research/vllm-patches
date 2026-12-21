@@ -32,4 +32,7 @@ RUN set -eu \
     && MOE_DIR="$VLLM_PKG/model_executor/layers/fused_moe/configs" \
     && { test -d "$MOE_DIR" || { echo "fused_moe configs dir not found: $MOE_DIR"; exit 1; }; } \
     && cp -v /opt/patches/moe-configs/*.json "$MOE_DIR"/ \
+    && python3 /opt/patches/install_kernels.py \
+    && mkdir -p /opt/vllm-cc \
+    && cp -rv /opt/patches/autotune-configs /opt/vllm-cc/autotune-configs \
     && rm -rf /opt/patches

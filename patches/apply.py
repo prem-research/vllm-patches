@@ -322,6 +322,7 @@ def compute_digest(version, base_ref=""):
         the sha256 of its diff body (the actual bytes that get applied),
       * the Dockerfile bytes (they drive COPY/RUN/LABEL),
       * every tuned fused-MoE config under moe-configs/ (name + bytes),
+      * install_kernels.py, which decides the kernels baked into the image,
       * an optional base_ref (the upstream image digest, when supplied) so a
         base-image update also changes the digest.
     Out-of-range patches are omitted: they apply nothing, so they must not
@@ -353,6 +354,12 @@ def compute_digest(version, base_ref=""):
     # Tuned fused-MoE kernel configs are copied into the image verbatim.
     for cf in sorted((HERE / "moe-configs").glob("*.json"), key=lambda p: p.name):
         h.update(b"moe-config\0" + cf.name.encode() + b"\0" + cf.read_bytes())
+    # Saved FlashInfer autotune caches are copied into the image verbatim.
+    for cf in sorted((HERE / "autotune-configs").glob("*/autotune_configs.json")):
+        h.update(b"autotune\0" + cf.parent.name.encode() + b"\0" + cf.read_bytes())
+    kernels = HERE / "install_kernels.py"
+    if kernels.is_file():
+        h.update(b"kernels\0" + kernels.read_bytes())
     return h.hexdigest()
 
 
@@ -546,7 +553,14 @@ def py_apply_diff(root, diff, reverse=False, dry_run=False):
                     return False, f"file already exists: {new}"
                 continue
             if reverse:
-                if target.exists() and not dry_run:
+                # A missing or different file is not "already applied".
+                # Trailing newlines are ignored: `patch` keeps the final one.
+                if not target.is_file():
+                    return False, f"created file missing: {new}"
+                have = target.read_text(errors="replace").rstrip("\n")
+                if have != _apply_section("", hunks, False).rstrip("\n"):
+                    return False, f"created file differs: {new}"
+                if not dry_run:
                     target.unlink()
                 continue
             # create

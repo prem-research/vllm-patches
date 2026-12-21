@@ -1,6 +1,6 @@
 # patch: cc-bounced-output-copy
 # severity: advisory
-# vllm: ">=0.30.0 <0.31.0"
+# vllm: ">=0.30.0 <0.32.0"
 # target: vllm/v1/worker/gpu/async_utils.py
 # guard-must-contain: "def async_copy_to_np(x: torch.Tensor) -> np.ndarray:"
 # Independent output storage; shared-buffer reuse removed for correctness.

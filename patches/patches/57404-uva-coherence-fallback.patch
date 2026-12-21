@@ -1,6 +1,6 @@
 # patch: vllm-57404-uva-coherence-fallback
 # severity: required
-# vllm: ">=0.30.0 <0.31.0"
+# vllm: ">=0.30.0 <0.32.0"
 # target: vllm/utils/platform_utils.py
 # guard-must-contain: "@cache\ndef is_uva_available()"
 #

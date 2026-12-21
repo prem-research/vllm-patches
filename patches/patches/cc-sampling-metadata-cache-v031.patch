@@ -1,0 +1,133 @@
+# patch: cc-sampling-metadata-cache-v031
+# severity: required
+# vllm: "==0.31.0"
+# target: vllm/v1/worker/gpu/buffer_utils.py
+# guard-must-contain: "class NonUvaBuffer:"
+#
+# 0.31.0 form of cc-sampling-metadata-cache: cache sixteen CPU-owned,
+# GPU-read-only sampling/scalar/count fields. The sampler hunk moved because
+# 0.31.0 builds the logit-bias and bad-words states as locals.
+# Gates: VLLM_CC_CACHE_SAMPLING_METADATA=1 and VLLM_CC_CACHE_READONLY_METADATA=1.
+#
+--- a/vllm/v1/worker/gpu/block_table.py
++++ b/vllm/v1/worker/gpu/block_table.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from collections.abc import Iterable
+ 
+ import torch
+@@ -66,6 +67,12 @@ class BlockTables:
+         self.num_blocks = UvaBackedTensor(
+             (self.num_kv_cache_groups, self.max_num_reqs), dtype=torch.int32
+         )
++
++        # Counts are CPU-owned; GPU block-table payloads still update independently.
++        if os.environ.get("VLLM_CC_CACHE_READONLY_METADATA") == "1":
++            for buffer in self.num_blocks.pool._uva_bufs:
++                buffer._cc_cache_sampling_metadata = True
++
+         self.fused_writer: FusedStagedWriter | None = None
+         if self.num_kv_cache_groups > 1:
+             # Only the multi-group path uses the fused writer.
+--- a/vllm/v1/worker/gpu/buffer_utils.py
++++ b/vllm/v1/worker/gpu/buffer_utils.py
+@@ -340,3 +340,36 @@ def _load_ptr(ptr_to_ptr, elem_dtype):
+     ptr = tl.load(ptr_to_ptr)
+     ptr = tl.cast(ptr, tl.pointer_type(elem_dtype))
+     return tl.multiple_of(ptr, 16)
++
++
++# Opt-in CC experiment: retain per-slot publication for unchanged sampling data.
++_cc_sampling_original_uva = NonUvaBuffer.uva
++
++
++def _cc_sampling_cached_uva(self, n=None):
++    if not getattr(self, "_cc_cache_sampling_metadata", False):
++        self._cc_sampling_publication = None
++        return _cc_sampling_original_uva(self, n)
++    if torch.cuda.is_current_stream_capturing():
++        self._cc_sampling_publication = None
++        return _cc_sampling_original_uva(self, n)
++
++    source = self.np if n is None else self.np[:n]
++    signature = (n, source.shape, source.tobytes())
++    publication = getattr(self, "_cc_sampling_publication", None)
++    consumer = torch.cuda.current_stream(self._uva.device)
++    if publication is not None and publication[0] == signature:
++        consumer.wait_event(publication[1])
++        self._cc_sampling_cache_hits = getattr(self, "_cc_sampling_cache_hits", 0) + 1
++        return self._uva if n is None else self._uva[:n]
++
++    self._cc_sampling_publication = None
++    out = _cc_sampling_original_uva(self, n)
++    published = torch.cuda.Event()
++    published.record(consumer)
++    self._cc_sampling_publication = (signature, published)
++    self._cc_sampling_cache_misses = getattr(self, "_cc_sampling_cache_misses", 0) + 1
++    return out
++
++
++NonUvaBuffer.uva = _cc_sampling_cached_uva
+--- a/vllm/v1/worker/gpu/sample/sampler.py
++++ b/vllm/v1/worker/gpu/sample/sampler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from collections.abc import Sequence
+ 
+ import numpy as np
+@@ -76,6 +77,25 @@ class Sampler:
+         ]
+ 
+         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
++
++        # Cache scalar/count publications, never their independently staged payloads.
++        if os.environ.get("VLLM_CC_CACHE_READONLY_METADATA") == "1":
++            tensors = (
++                self.penalties_state.repetition_penalty,
++                self.penalties_state.frequency_penalty,
++                self.penalties_state.presence_penalty,
++                logit_bias_state.num_allowed_token_ids,
++                logit_bias_state.num_logit_bias,
++                logit_bias_state.min_lens,
++                logit_bias_state.num_stop_token_ids,
++                logit_bias_state.restore_when_all_masked,
++                bad_words_state.num_bad_words,
++                self.logprob_token_ids_state.num_token_ids,
++            )
++            for tensor in tensors:
++                for buffer in tensor.pool._uva_bufs:
++                    buffer._cc_cache_sampling_metadata = True
++
+         self.thinking_budget_state = ThinkingBudgetState(
+             req_states, vllm_config.reasoning_config
+         )
+--- a/vllm/v1/worker/gpu/sample/states.py
++++ b/vllm/v1/worker/gpu/sample/states.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
++
+ import numpy as np
+ import torch
+ 
+@@ -34,6 +36,14 @@ class SamplingStates:
+         self.top_p.np.fill(1.0)
+         self.top_p.copy_to_uva()
+ 
++
++        # Five static CPU-owned fields only; preserve each pool's slot rotation.
++        if os.environ.get("VLLM_CC_CACHE_SAMPLING_METADATA") == "1":
++            for tensor in (self.temperature, self.top_p, self.top_k,
++                           self.min_p, self.seeds):
++                for buffer in tensor.pool._uva_bufs:
++                    buffer._cc_cache_sampling_metadata = True
++
+         self.num_logprobs = np.empty(self.max_num_reqs, dtype=np.int32)
+         # -1 means no logprobs are requested.
+         self.num_logprobs.fill(NO_LOGPROBS)

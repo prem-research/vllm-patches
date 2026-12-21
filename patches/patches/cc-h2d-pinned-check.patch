@@ -1,6 +1,6 @@
 # patch: cc-h2d-pinned-check
 # severity: advisory
-# vllm: ">=0.30.0 <0.31.0"
+# vllm: ">=0.30.0 <0.32.0"
 # target: vllm/utils/torch_utils.py
 # guard-must-contain: "return t.to(device=device, dtype=dtype, non_blocking=True)"
 #

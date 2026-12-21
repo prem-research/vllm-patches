@@ -7,23 +7,32 @@ repository root.
 
 ## Current patch set
 
-15 patches across versions: 13 `required` (a failure fails the build), 2 `advisory`
+24 patches across versions: 22 `required` (a failure fails the build), 2 `advisory`
 (best-effort; a failure is reported but not fatal).
 
 | patch                          | sev      | vllm range         | target file                                   | env gate                          | what it does |
 |--------------------------------|----------|--------------------|-----------------------------------------------|-----------------------------------|--------------|
-| `57404-uva-coherence-fallback` | required | `>=0.30.0 <0.31.0` | `utils/platform_utils.py`                     | — (auto)                          | backport of vLLM #57404: probe pinned-memory UVA coherence, fall back to explicit copies under CC |
-| `59655-dspark-mxfp4-loader`    | required | `>=0.30.0 <0.31.0` | `models/deepseek_v41/quant_config.py`         | — (auto)                          | backport of vLLM #59655: load DeepSeek V4.1 DSpark draft experts as MXFP4 instead of NVFP4 (fixes zero draft acceptance) |
-| `60945-adaptive-residual-bounds` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/spec_decode/rejection_sampler_utils.py` | — (auto)               | backport of vLLM #60945: bounds-check the residual-mass kernel when adaptive verification ends early |
+| `cc-dual-tp4` | required | `==0.31.0` | `entrypoints/cc_dual_tp4.py` | explicit module launch | Run two TP4 servers behind one TCP port |
+| `cc-piecewise-sizes` | required | `==0.31.0` | `v1/worker/gpu/cudagraph_utils.py` | `VLLM_CC_PIECEWISE_SIZES` | Limit mixed graph sizes while preserving decode graphs |
+| `cc-defer-output-copy-v031` | required | `==0.31.0` | `v1/worker/gpu/async_utils.py` | `VLLM_CC_DEFER_OUTPUT_COPY=1` | 0.31.0 form of `cc-defer-output-copy`; adds prompt token-id logprobs and the auxiliary output connector |
+| `cc-defer-draft-copy-v031` | required | `==0.31.0` | `v1/worker/gpu/spec_decode/utils.py` | `VLLM_CC_DEFER_DRAFT_COPY=1` | read structured-output draft tokens back when the scheduler asks, not during drafting |
+| `cc-cache-idx-mapping-v031` | required | `==0.31.0` | `v1/worker/gpu/model_runner.py` | `VLLM_CC_CACHE_IDX_MAPPING=1` | 0.31.0 form of `cc-cache-idx-mapping` for the int32 mapping upload |
+| `cc-sampling-metadata-cache-v031` | required | `==0.31.0` | `v1/worker/gpu/buffer_utils.py` | `VLLM_CC_CACHE_SAMPLING_METADATA=1` + `VLLM_CC_CACHE_READONLY_METADATA=1` | 0.31.0 form of `cc-sampling-metadata-cache` for the logits-processor sampler |
+| `v2-spec-reject-invalid-drafts-v031` | required | `==0.31.0` | `v1/worker/gpu/model_runner.py` | — (auto) | 0.31.0 form of `v2-spec-reject-invalid-drafts-v030` |
+| `cc-reuse-autotune-cache-v031` | required | `==0.31.0` | `model_executor/warmup/kernel_warmup.py` | `VLLM_CC_REUSE_AUTOTUNE_CACHE=1` | serve from a saved FlashInfer autotune cache instead of profiling on every start |
+| `cc-preaccept-memory` | required | `==0.31.0` | `entrypoints/cli/main.py`, `cc_preaccept.py` | `VLLM_CC_PREACCEPT_MEMORY=1` | touch free guest memory before `vllm serve` starts, so a TDX or SEV-SNP guest accepts it up front |
+| `57404-uva-coherence-fallback` | required | `>=0.30.0 <0.32.0` | `utils/platform_utils.py`                     | — (auto)                          | backport of vLLM #57404: probe pinned-memory UVA coherence, fall back to explicit copies under CC |
+| `59655-dspark-mxfp4-loader`    | required | `>=0.30.0 <0.32.0` | `models/deepseek_v41/quant_config.py`         | — (auto)                          | backport of vLLM #59655: load DeepSeek V4.1 DSpark draft experts as MXFP4 instead of NVFP4 (fixes zero draft acceptance) |
+| `60945-adaptive-residual-bounds` | required | `>=0.30.0 <0.32.0` | `v1/worker/gpu/spec_decode/rejection_sampler_utils.py` | — (auto)               | backport of vLLM #60945: bounds-check the residual-mass kernel when adaptive verification ends early |
 | `cc-defer-sampled-tokens-v028` | required | `==0.28.0` | `v1/worker/gpu_model_runner.py` | `VLLM_CC_DEFER_OUTPUT_COPY=1` | defer the sampled-token copy on eligible target-only V1 steps. Requests needing CPU output IDs or auxiliary output tensors use the upstream path. |
 | `cc-defer-output-copy`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_DEFER_OUTPUT_COPY=1`     | snapshot all GPU output fields on the main stream, including logprobs, prompt logprobs, sampling masks, routed experts, and the EP fault flag; defer blocking D2H to the output thread |
-| `cc-staged-h2d`                | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/buffer_utils.py`               | `VLLM_CC_STAGED_H2D=1`            | route H2D through a double-buffered staging tensor on a prep stream to avoid racing the reader under CC |
+| `cc-staged-h2d`                | required | `>=0.30.0 <0.32.0` | `v1/worker/gpu/buffer_utils.py`               | `VLLM_CC_STAGED_H2D=1`            | route H2D through a double-buffered staging tensor on a prep stream to avoid racing the reader under CC |
 | `cc-cache-idx-mapping`         | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_CACHE_IDX_MAPPING=1`     | reuse the request-index mapping device tensor when unchanged, skipping a per-step H2D |
-| `cc-dynamic-metadata-h2d`      | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_DYNAMIC_H2D=1`           | stage CPU-owned request/logits/query-index metadata on a separate stream, guarded by a completion event |
-| `cc-trtllm-ar8-workspace`      | required | `>=0.30.0 <0.31.0` | `distributed/device_communicators/flashinfer_all_reduce.py` | `VLLM_CC_FI_AR_MAX_MIB=8` | bound the standalone TRT-LLM all-reduce allocation and dispatch cutoff to 8 MiB |
+| `cc-dynamic-metadata-h2d`      | required | `>=0.30.0 <0.32.0` | `v1/worker/gpu/model_runner.py`               | `VLLM_CC_DYNAMIC_H2D=1`           | stage CPU-owned request/logits/query-index metadata on a separate stream, guarded by a completion event |
+| `cc-trtllm-ar8-workspace`      | required | `>=0.30.0 <0.32.0` | `distributed/device_communicators/flashinfer_all_reduce.py` | `VLLM_CC_FI_AR_MAX_MIB=8` | bound the standalone TRT-LLM all-reduce allocation and dispatch cutoff to 8 MiB |
 | `cc-sampling-metadata-cache`   | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/buffer_utils.py`               | `VLLM_CC_CACHE_SAMPLING_METADATA=1` + `VLLM_CC_CACHE_READONLY_METADATA=1` | cache sixteen unchanged CPU-owned, GPU-read-only sampling/scalar/count arrays instead of re-uploading them every step |
-| `cc-bounced-output-copy`       | advisory | `>=0.30.0 <0.31.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_BOUNCED_OUTPUT_COPY=1`   | allocate independent output buffers for the final D2H; shared reuse removed for correctness (perf-only; low standalone payoff — see note below) |
-| `cc-h2d-pinned-check`          | advisory | `>=0.30.0 <0.31.0` | `utils/torch_utils.py`                        | — (auto)                          | make `async_tensor_h2d` honest/non-wasteful under CC: drop the `pin_memory=True` staging buffer when the pin silently failed (removing a wasted CPU→CPU copy), and set `non_blocking` from the source's actual `is_pinned()` so a pageable H2D does a correct blocking copy instead of a mislabeled async one (perf-only) |
+| `cc-bounced-output-copy`       | advisory | `>=0.30.0 <0.32.0` | `v1/worker/gpu/async_utils.py`                | `VLLM_CC_BOUNCED_OUTPUT_COPY=1`   | allocate independent output buffers for the final D2H; shared reuse removed for correctness (perf-only; low standalone payoff — see note below) |
+| `cc-h2d-pinned-check`          | advisory | `>=0.30.0 <0.32.0` | `utils/torch_utils.py`                        | — (auto)                          | make `async_tensor_h2d` honest/non-wasteful under CC: drop the `pin_memory=True` staging buffer when the pin silently failed (removing a wasted CPU→CPU copy), and set `non_blocking` from the source's actual `is_pinned()` so a pageable H2D does a correct blocking copy instead of a mislabeled async one (perf-only) |
 | `dynamic-mamba-capture-widths` | required | `>=0.30.0 <0.31.0` | `v1/attention/backends/mamba_attn.py`         | — (auto)                          | permit widths from the configured dynamic schedule during Mamba full-graph capture |
 | `dynamic-dflash-zero-query-skip` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/spec_decode/dflash/speculator.py` | — (auto)                        | for DP1 zero-depth batches, preserve context K/V insertion and skip query-model drafting (see qualification limits below) |
 | `v2-spec-reject-invalid-drafts-v030` | required | `>=0.30.0 <0.31.0` | `v1/worker/gpu/model_runner.py` | — (auto) | pass grammar-invalid `-1` draft markers to V2 rejection sampling while clamping model input IDs |
@@ -347,3 +356,80 @@ apply unconditionally (no env gate) but short-circuit to the stock path when no
 dynamic schedule is configured, so fixed-depth deployments are unaffected.
 Validation covers TP8/DP1, async scheduling, unstructured short-chat on a
 single FP8 model family; structured output and DP>1 are not qualified.
+
+## vLLM 0.31.0
+
+The image build applies 16 patches to 0.31.0:
+
+- eight 0.30 patches unchanged, with the range widened to `<0.32.0`
+- four rewritten as `-v031` because the 0.30 hunks no longer match
+- the new `cc-defer-draft-copy-v031`, `cc-reuse-autotune-cache-v031`,
+  `cc-dual-tp4` and `cc-piecewise-sizes`
+
+`dynamic-mamba-capture-widths` and `dynamic-dflash-zero-query-skip` are not
+carried; no 0.31.0 deployment uses a dynamic schedule yet.
+
+With only `VLLM_CC_DEFER_OUTPUT_COPY=1`, the set passed 647 of 648
+known-answer checks on eight B200s under Confidential Computing (TDX guest,
+two TP4 engines, DeepSeek V4.1 Flash 1214 with DSpark). The other switches
+have passed source and CPU checks only, and no benchmark has been run.
+Enable and measure them one at a time.
+
+### Reusing the autotune cache
+
+vLLM loads a saved FlashInfer autotune cache and then tunes again, because
+FlashInfer only returns cached choices outside tuning mode.
+
+`VLLM_CC_REUSE_AUTOTUNE_CACHE=1` skips the tuning when a cache loads for the
+current environment. Without one, it tunes as before. Set
+`VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/opt/vllm-cc/autotune-configs` to use the
+caches in the image, copied from `patches/autotune-configs/<config hash>/`.
+The directory may be read-only.
+
+| Config hash | Tuned for |
+|---|---|
+| `1bc549fc2ed09d518bea72fb7210ec5aa26789c0f7c76c5c61867ccde524893b` | DeepSeek V4.1 Flash 1214, TP4 with DSpark, B200 under CC, FlashInfer 0.7.0.post1 |
+
+Regenerate a cache when the image or the serving config changes.
+
+### Accepting guest memory before start
+
+`VLLM_CC_PREACCEPT_MEMORY=1` makes `vllm serve` touch the guest's free memory
+before it starts, so a TDX or SEV-SNP guest accepts it up front. Without it
+the NVIDIA driver ran out of memory during CUDA graph capture on about one
+B200 start in four. It leaves `VLLM_CC_PREACCEPT_HEADROOM_GIB` (default 24)
+untouched and does nothing outside a confidential guest.
+
+### FlashInfer kernels for offline guests
+
+`flashinfer-cubin` fetches the cute-dsl FMHA kernels for Blackwell GPUs on
+first use, which fails in a guest with no network. For vLLM 0.31.0 and later,
+`install_kernels.py` installs them at image build (1,456 files, about 680 MB)
+and checks each file against FlashInfer's own manifests. The build needs
+network access and takes about ten minutes longer.
+
+### Two TP4 engines on eight GPUs
+
+Run `python3 -m vllm.entrypoints.cc_dual_tp4 /models/model [vllm serve options]`.
+Engines run on GPUs 0–3 and 4–7 and share weights and `HF_HOME`. The
+launcher overrides `-tp`, `--host` and `--port`, and rejects `--uds`,
+`--headless`, `--grpc`, `-pp` and `-dp`.
+
+- Port 8001 opens once both engines are healthy. New connections alternate
+  between engines. There is no authentication, so keep the network private.
+  `/metrics` reaches one engine.
+- `VLLM_CC_DUAL_TP4_STAGGER_START=1` starts the second engine only when the
+  first is healthy.
+- `/health` returns 503 unless both engines passed the last check (every
+  10 s). It is answered only as the first request on a connection.
+- An engine exit or six failed checks stops both engines. On SIGTERM, engines
+  get `--shutdown-timeout` + 20 s to drain before SIGKILL.
+
+### Piecewise graph sizes
+
+Set `VLLM_CC_PIECEWISE_SIZES` to a comma-separated subset of the configured
+graph sizes, including the largest, to capture fewer PIECEWISE graphs. Unset
+keeps all sizes. On 229 held-out C64 steps, `512,768,1024,1408,2048,4096,8192`
+cut simulated padding to 41,014 rows from 83,638 with
+`512,1024,2048,4096,8192`. Measure GPU memory, startup time, latency and
+output quality before rollout.
