@@ -122,7 +122,7 @@ you expect to serve.
 - **DeepSeek** used five DSpark draft tokens, four short prompts and a
   256-token output limit. We ran three rounds per phase and compared the
   patched median with the higher of the two baseline medians measured before
-  and after the change. See the [benchmark report](https://github.com/prem-research/vllm-patches/pull/19).
+  and after the change.
 - **Nemotron** ran two warmed repeats with speculative decoding disabled.
   The 0.3% difference at 64 requests was within run-to-run variation.
 - **Qwen** ran ShareGPT prompts after warmup on vLLM 0.28.0 with speculative
