@@ -75,3 +75,43 @@ def test_rejects_a_path_in_the_manifest(tmp_path):
     (tmp_path / "repo" / SUBDIR / "checksums.txt").write_bytes(manifest)
     with pytest.raises(ValueError, match="Unexpected kernel name"):
         K.install(url, tmp_path / "cubins", SUBDIR, hashlib.sha256(manifest).hexdigest())
+
+
+def test_retries_a_download_that_is_cut_short(monkeypatch):
+    import http.client
+
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            calls.append(1)
+            if len(calls) < 3:
+                raise http.client.IncompleteRead(b"alp", 2)
+            return b"alpha"
+
+    monkeypatch.setattr(K, "urlopen", lambda url, timeout: Response())
+    monkeypatch.setattr(K.time, "sleep", lambda seconds: None)
+    assert K.fetch("https://example.invalid/a.so", hashlib.sha256(b"alpha").hexdigest()) == b"alpha"
+    assert len(calls) == 3
+
+
+def test_gives_up_after_the_last_attempt(monkeypatch):
+    import http.client
+
+    calls = []
+
+    def cut_short(url, timeout):
+        calls.append(1)
+        raise http.client.IncompleteRead(b"", 5)
+
+    monkeypatch.setattr(K, "urlopen", cut_short)
+    monkeypatch.setattr(K.time, "sleep", lambda seconds: None)
+    with pytest.raises(http.client.IncompleteRead):
+        K.fetch("https://example.invalid/a.so", "0" * 64)
+    assert len(calls) == K.ATTEMPTS

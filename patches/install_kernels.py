@@ -7,6 +7,7 @@ FlashInfer. A vLLM older than 0.31.0 is left unchanged.
 """
 
 import hashlib
+import http.client
 import platform
 import re
 import sys
@@ -17,6 +18,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 MIN_VLLM = (0, 31)
+ATTEMPTS = 6
 
 
 def sha256(data):
@@ -25,15 +27,16 @@ def sha256(data):
 
 def fetch(url, expected):
     """Download one artifact and return its bytes once the checksum matches."""
-    for attempt in range(4):
+    for attempt in range(ATTEMPTS):
         try:
             with urlopen(url, timeout=60) as response:
                 data = response.read()
             if sha256(data) != expected:
                 raise ValueError(f"Checksum mismatch for {url}")
             return data
-        except OSError:
-            if attempt == 3:
+        # A response cut short raises IncompleteRead, which is not an OSError.
+        except (OSError, http.client.HTTPException):
+            if attempt == ATTEMPTS - 1:
                 raise
             time.sleep(2**attempt)
 
