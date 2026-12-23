@@ -140,7 +140,9 @@ Single-stream throughput fell from 181 to 169 tokens/s (**−6.8%**).
 ## Build from source
 
 `vllm-bases` lists the images CI builds: the base reference pinned by digest,
-the vLLM version it stands for, and the upstream commit the patch checks use.
+the vLLM version it stands for, and the upstream commit the patch checks use. A base
+built from a commit that upstream never published omits the commit; the patch checks
+skip it and its image build applies the patches.
 
 ```
 vllm/vllm-openai:v0.30.0@sha256:8a69ffad… 0.30.0 ced6857a…

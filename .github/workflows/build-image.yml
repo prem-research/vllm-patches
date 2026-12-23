@@ -43,8 +43,8 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys
           manual = os.environ.get("INPUT_VLLM_BASE", "").strip()
-          # vllm-bases: "<repo:tag@sha256:...> <version> <upstream commit>" per
-          # line, the same three columns ci.yml reads. refs keeps each ref as
+          # vllm-bases: "<repo:tag@sha256:...> <version> [<upstream commit>]" per
+          # line, the same columns ci.yml reads. refs keeps each ref as
           # written, digest included: that is what the build receives. pinned
           # maps the digest-free ref to its pinned ref and declared version.
           refs, pinned = [], {}
@@ -53,8 +53,8 @@ jobs:
               if not line:
                   continue
               cols = line.split()
-              if len(cols) < 3:
-                  sys.exit(f"vllm-bases:{n}: want <ref@sha256:...> <version> <commit>, got {line!r}")
+              if len(cols) < 2:
+                  sys.exit(f"vllm-bases:{n}: want <ref@sha256:...> <version> [<commit>], got {line!r}")
               ref, ver = cols[0], cols[1]
               # A tag can move; only a digest pins the base. Refuse an unpinned
               # base, which would silently ship a different image under the same tag.

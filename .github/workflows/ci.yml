@@ -46,8 +46,10 @@ jobs:
               line = line.split("#", 1)[0].strip()
               if not line:
                   continue
-              ref, ver, commit = line.split()[:3]
-              out.append({"version": ver, "commit": commit})
+              ref, ver, *commit = line.split()
+              # A base without a commit has no public source to check; its build applies the patches.
+              if commit:
+                  out.append({"version": ver, "commit": commit[0]})
           print("matrix=" + json.dumps(out))
           PY
 
