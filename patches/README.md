@@ -7,7 +7,7 @@ repository root.
 
 ## Current patch set
 
-24 patches across versions: 22 `required` (a failure fails the build), 2 `advisory`
+26 patches across versions: 24 `required` (a failure fails the build), 2 `advisory`
 (best-effort; a failure is reported but not fatal).
 
 | patch                          | sev      | vllm range         | target file                                   | env gate                          | what it does |
@@ -20,7 +20,9 @@ repository root.
 | `cc-sampling-metadata-cache-v031` | required | `==0.31.0` | `v1/worker/gpu/buffer_utils.py` | `VLLM_CC_CACHE_SAMPLING_METADATA=1` + `VLLM_CC_CACHE_READONLY_METADATA=1` | 0.31.0 form of `cc-sampling-metadata-cache` for the logits-processor sampler |
 | `v2-spec-reject-invalid-drafts-v031` | required | `==0.31.0` | `v1/worker/gpu/model_runner.py` | — (auto) | 0.31.0 form of `v2-spec-reject-invalid-drafts-v030` |
 | `cc-reuse-autotune-cache-v031` | required | `==0.31.0` | `model_executor/warmup/kernel_warmup.py` | `VLLM_CC_REUSE_AUTOTUNE_CACHE=1` | serve from a saved FlashInfer autotune cache instead of profiling on every start |
-| `cc-preaccept-memory` | required | `==0.31.0` | `entrypoints/cli/main.py`, `cc_preaccept.py` | `VLLM_CC_PREACCEPT_MEMORY=1` | touch free guest memory before `vllm serve` starts, so a TDX or SEV-SNP guest accepts it up front |
+| `cc-preaccept-memory` | required | `>=0.31.0 <0.37.0` | `entrypoints/cli/main.py`, `cc_preaccept.py` | `VLLM_CC_PREACCEPT_MEMORY=1` | touch free guest memory before `vllm serve` starts, so a TDX or SEV-SNP guest accepts it up front |
+| `vllm-72024-draft-kv-pool` | required | `>=0.36 <0.37` | `v1/core/kv_cache_coordinator.py` and 16 more | `--draft-kv-pool` | backport of PR #72024: the drafter keeps its KV cache in its own pool |
+| `cc-timing-event-v036` | required | `>=0.36 <0.37` | `v1/worker/gpu/async_utils.py` | — (auto) | adaptive verification no longer crashes at engine start under CC |
 | `57404-uva-coherence-fallback` | required | `>=0.30.0 <0.32.0` | `utils/platform_utils.py`                     | — (auto)                          | backport of vLLM #57404: probe pinned-memory UVA coherence, fall back to explicit copies under CC |
 | `59655-dspark-mxfp4-loader`    | required | `>=0.30.0 <0.32.0` | `models/deepseek_v41/quant_config.py`         | — (auto)                          | backport of vLLM #59655: load DeepSeek V4.1 DSpark draft experts as MXFP4 instead of NVFP4 (fixes zero draft acceptance) |
 | `60945-adaptive-residual-bounds` | required | `>=0.30.0 <0.32.0` | `v1/worker/gpu/spec_decode/rejection_sampler_utils.py` | — (auto)               | backport of vLLM #60945: bounds-check the residual-mass kernel when adaptive verification ends early |

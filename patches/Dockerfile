@@ -30,8 +30,10 @@ RUN set -eu \
     && VLLM_PKG="${VLLM_ROOT:+$VLLM_ROOT/vllm}" \
     && VLLM_PKG="${VLLM_PKG:-$(python3 -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("vllm").origin))')}" \
     && MOE_DIR="$VLLM_PKG/model_executor/layers/fused_moe/configs" \
-    && { test -d "$MOE_DIR" || { echo "fused_moe configs dir not found: $MOE_DIR"; exit 1; }; } \
-    && cp -v /opt/patches/moe-configs/*.json "$MOE_DIR"/ \
+    && if test -d "$MOE_DIR"; then cp -v /opt/patches/moe-configs/*.json "$MOE_DIR"/; \
+       elif python3 -c 'import re, sys; from importlib.metadata import version; sys.exit(tuple(map(int, re.match(r"(\d+)\.(\d+)", version("vllm")).groups())) < (0, 36))'; \
+       then echo "fused_moe configs: none in this vLLM, skipped"; \
+       else echo "fused_moe configs dir not found: $MOE_DIR"; exit 1; fi \
     && python3 /opt/patches/install_kernels.py \
     && mkdir -p /opt/vllm-cc \
     && cp -rv /opt/patches/autotune-configs /opt/vllm-cc/autotune-configs \
