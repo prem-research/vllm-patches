@@ -1,0 +1,24 @@
+# patch: cc-timing-event-v036
+# severity: required
+# vllm: ">=0.36 <0.37"
+# target: vllm/v1/worker/gpu/async_utils.py
+# guard-must-contain: "return torch.Event(enable_timing=True)"
+#
+# Adaptive verification crashes at engine start under NVIDIA CC: the step timer
+# gets the CC layer's torch.Event subclass, which elapsed_time() rejects. Use
+# the original class for timing events.
+#
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -37,7 +37,10 @@
+ 
+ 
+ def _timing_event() -> torch.Event:
+-    return torch.Event(enable_timing=True)
++    # The CC layer's torch.Event subclass is rejected by Event.elapsed_time().
++    from vllm.v1.conf_compute_utils import _orig_event_cls
++
++    return _orig_event_cls(enable_timing=True)
+ 
+ 
+ @dataclass(slots=True)

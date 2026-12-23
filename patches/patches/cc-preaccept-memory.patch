@@ -1,6 +1,6 @@
 # patch: cc-preaccept-memory
 # severity: required
-# vllm: "==0.31.0"
+# vllm: ">=0.31.0 <0.37.0"
 # target: vllm/entrypoints/cli/main.py
 # creates: vllm/cc_preaccept.py
 # guard-must-contain: "if maybe_run_omni():"
